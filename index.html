@@ -20,6 +20,8 @@
     width: min(100vw, 56.25dvh);
     max-height: 100dvh;
     object-fit: contain;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
   }
   #status {
     position: fixed;
@@ -38,11 +40,13 @@
     z-index: 50;
   }
 </style>
-<canvas width="1080" height="1920" aria-label="Animated koi pond with lily pads and blooming lotus flowers."></canvas>
+<canvas width="1080" height="1920" aria-label="Pixel-art koi pond with lily pads and blooming lotus flowers."></canvas>
 <div id="status"></div>
 <script>
   const W = 1080, H = 1920, LOOP = 24;
+  const PW = 270, PH = 480, PX = 4; // 4x4 pixel grid matching 9:16 portrait
   const statusEl = document.getElementById("status");
+
   function showError(msg) {
     statusEl.textContent = msg;
     statusEl.style.display = "block";
@@ -52,401 +56,280 @@
 
   const canvas = document.querySelector("canvas");
   const c = canvas.getContext("2d", { alpha: false });
-  const { PI, sin, cos, atan2 } = Math;
+  const { PI, sin, cos, atan2, floor, round } = Math;
 
-  function layer(w = W, h = H) {
-    const el = document.createElement("canvas");
-    el.width = w;
-    el.height = h;
-    return el.getContext("2d");
-  }
-  function clamp(x) { return Math.min(1, Math.max(0, x)); }
+  function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function smoothstep(a, b, x) {
-    const t = clamp((x - a) / (b - a));
+    const t = clamp01((x - a) / (b - a));
     return t * t * (3 - 2 * t);
   }
+  function pxRect(ctx, x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(round(x), round(y), Math.max(1, round(w)), Math.max(1, round(h)));
+  }
 
-  // Offscreen koi & lotus sprite atlas
-  const atlas = layer(1024, 512);
-  function buildAtlas() {
-    atlas.clearRect(0, 0, 1024, 512);
-    const g = atlas;
+  // Offscreen pixel buffer
+  const pond = document.createElement("canvas");
+  pond.width = PW;
+  pond.height = PH;
+  const pctx = pond.getContext("2d", { alpha: false });
+  pctx.imageSmoothingEnabled = false;
 
-    // Tile 0: Kohaku koi body
-    g.save();
-    g.translate(256, 256);
-    g.fillStyle = "#261412";
-    g.beginPath();
-    g.ellipse(0, 0, 68, 224, 0, 0, PI * 2);
-    g.fill();
-    g.fillStyle = "#f7efe6";
-    g.beginPath();
-    g.ellipse(0, 0, 60, 214, 0, 0, PI * 2);
-    g.fill();
-    const patches = [
-      [0, -145, 48, 56, "#ea5a1e"],
-      [-22, -45, 36, 52, "#f26b24"],
-      [24, 28, 38, 58, "#d94718"],
-      [-14, 118, 30, 48, "#ea5a1e"],
-      [12, 168, 22, 34, "#c83b14"],
+  const PAL = {
+    waterDeep: "#183e4a",
+    waterMid: "#245765",
+    waterLight: "#3b7682",
+    waterRim: "#67a4ad",
+    padDark: "#2d4927",
+    padMid: "#4d7134",
+    padLight: "#769946",
+    padVein: "#94b558",
+    koiOutline: "#3d1810",
+    koiWhite: "#f5efe6",
+    koiShade: "#c7beb4",
+    koiOrange: "#e85a1c",
+    koiBright: "#ff8838",
+    koiDeep: "#b83612",
+    koiFin: "#f7e3c6",
+    lotusOuter: "#b85c7b",
+    lotusMid: "#e38da8",
+    lotusLight: "#f9c6d6",
+    lotusCore: "#e89d22",
+    lotusGold: "#ffd65c",
+    sparkle: "#fff2c2",
+  };
+
+  const PADS = [
+    { x: 34,  y: 78,  rx: 28, ry: 18, rot: 0.2,  notch: 0.4 },
+    { x: 128, y: 18,  rx: 34, ry: 22, rot: -0.3, notch: 2.3 },
+    { x: 215, y: 36,  rx: 38, ry: 24, rot: 0.5,  notch: -2.5 },
+    { x: 246, y: 108, rx: 30, ry: 20, rot: 0.1,  notch: 3.1 },
+    { x: 12,  y: 122, rx: 24, ry: 16, rot: -0.2, notch: 0.1 },
+    { x: 248, y: 186, rx: 25, ry: 17, rot: 0.4,  notch: 2.8 },
+    { x: 142, y: 396, rx: 24, ry: 15, rot: -0.1, notch: 1.4 },
+    { x: 218, y: 408, rx: 28, ry: 18, rot: 0.2,  notch: -1.8 },
+    { x: 168, y: 458, rx: 38, ry: 24, rot: 0.05, notch: 2.2 },
+    { x: 76,  y: 452, rx: 24, ry: 16, rot: -0.3, notch: -0.6 },
+  ];
+
+  const LOTUSES = [
+    { x: 236, y: 268, scale: 1.05, phase: 0.0 },
+    { x: 36,  y: 422, scale: 1.25, phase: 2.1 },
+    { x: 4,   y: 236, scale: 0.72, phase: 4.2 },
+  ];
+
+  function drawPixelWater(t) {
+    for (let y = 0; y < PH; y += 2) {
+      const ny = y / PH;
+      for (let x = 0; x < PW; x += 2) {
+        const nx = x / PW;
+        const w1 = sin(nx * 19 + t * 0.9) * cos(ny * 26 - t * 0.65);
+        const w2 = sin((nx + ny) * 31 - t * 1.25);
+        const ridge = 1 - Math.min(1, Math.abs(w1 * 0.7 + w2 * 0.3));
+        const depthBias = sin(ny * 7.5 + w1 * 0.4) * 0.5 + 0.5;
+
+        let col = PAL.waterDeep;
+        if (ridge > 0.88) col = PAL.waterRim;
+        else if (ridge > 0.74) col = PAL.waterLight;
+        else if (depthBias > 0.58 || ridge > 0.56) col = PAL.waterMid;
+
+        pctx.fillStyle = col;
+        pctx.fillRect(x, y, 2, 2);
+      }
+    }
+    // Subtle dark reed-shadow streaks near top-left edge
+    for (let i = 0; i < 12; i++) {
+      const rx = 14 + i * 5;
+      const len = 18 + ((i * 11) % 24) + sin(t * 1.5 + i) * 3;
+      pxRect(pctx, rx, 94, 2, len, "rgba(13, 34, 42, 0.45)");
+    }
+  }
+
+  function drawPixelPad(pad, t) {
+    const bobY = sin(t * 1.2 + pad.notch) * 2.2;
+    const cx = pad.x;
+    const cy = pad.y + bobY;
+    const step = 2;
+
+    for (let dy = -pad.ry; dy <= pad.ry; dy += step) {
+      for (let dx = -pad.rx; dx <= pad.rx; dx += step) {
+        const ca = cos(pad.rot), sa = sin(pad.rot);
+        const lx = dx * ca - dy * sa;
+        const ly = dx * sa + dy * ca;
+        const dist = Math.hypot(lx / pad.rx, ly / pad.ry);
+        if (dist > 1.0) continue;
+
+        let ang = atan2(ly, lx) - pad.notch;
+        while (ang > PI) ang -= PI * 2;
+        while (ang < -PI) ang += PI * 2;
+        if (Math.abs(ang) < 0.24 && dist > 0.08) continue;
+
+        const edgeNoise = sin(ang * 9 + pad.notch * 3) * 0.05;
+        let col = PAL.padMid;
+        if (dist > 0.86 + edgeNoise) col = PAL.padDark;
+        else if (dist < 0.22) col = PAL.padVein;
+        else if (ly < -pad.ry * 0.25 || dist < 0.55) col = PAL.padLight;
+
+        pctx.fillStyle = col;
+        pctx.fillRect(round(cx + dx), round(cy + dy), step, step);
+      }
+    }
+  }
+
+  function drawPixelLotus(lot, t) {
+    const bloom = 0.92 + 0.08 * sin(t * 1.1 + lot.phase);
+    const s = lot.scale * bloom;
+    const rings = [
+      { count: 12, len: 24 * s, wid: 8 * s, r0: 6 * s, col: PAL.lotusOuter },
+      { count: 10, len: 19 * s, wid: 7 * s, r0: 4 * s, col: PAL.lotusMid },
+      { count: 8,  len: 13 * s, wid: 5 * s, r0: 2 * s, col: PAL.lotusLight },
     ];
-    for (const [px, py, rx, ry, col] of patches) {
-      g.fillStyle = col;
-      g.beginPath();
-      g.ellipse(px, py, rx, ry, 0, 0, PI * 2);
-      g.fill();
-    }
-    g.fillStyle = "rgba(255, 225, 180, 0.22)";
-    for (let y = -170; y <= 170; y += 22) g.fillRect(-52, y, 104, 6);
-    g.restore();
 
-    // Tile 1: Lotus radial petal texture
-    g.save();
-    g.translate(768, 256);
-    for (let r = 210; r >= 36; r -= 26) {
-      const petals = 14;
-      for (let i = 0; i < petals; i++) {
-        const a = (i / petals) * PI * 2 + (r % 52 === 0 ? 0.22 : 0);
-        g.save();
-        g.rotate(a);
-        g.fillStyle = r < 70 ? "#f8be3b" : (i % 2 === 0 ? "#f29ab2" : "#d96c8e");
-        g.beginPath();
-        g.ellipse(0, -r * 0.62, r * 0.24, r * 0.44, 0, 0, PI * 2);
-        g.fill();
-        g.restore();
+    for (const ring of rings) {
+      for (let i = 0; i < ring.count; i++) {
+        const a = (i / ring.count) * PI * 2 + lot.phase * 0.3 + sin(t * 0.8 + i) * 0.04;
+        const px = lot.x + cos(a) * (ring.r0 + ring.len * 0.45);
+        const py = lot.y + sin(a) * (ring.r0 + ring.len * 0.45);
+        pctx.save();
+        pctx.translate(round(px), round(py));
+        pctx.rotate(a);
+        pxRect(pctx, -ring.len * 0.5, -ring.wid * 0.5, ring.len, ring.wid, PAL.koiOutline);
+        pxRect(pctx, -ring.len * 0.5 + 1.5, -ring.wid * 0.5 + 1.5, Math.max(2, ring.len - 3), Math.max(2, ring.wid - 3), ring.col);
+        pctx.restore();
       }
     }
-    g.restore();
-  }
-  buildAtlas();
-
-  function createPondRenderer(texCanvas) {
-    const glCanvas = document.createElement("canvas");
-    glCanvas.width = W;
-    glCanvas.height = H;
-    const gl = glCanvas.getContext("webgl2", {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: true,
-    });
-    if (!gl) throw new Error("WebGL 2 is not available in this browser.");
-
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    const waterVs = `#version 300 es
-      precision highp float;
-      in vec2 pos;
-      out vec2 uv;
-      void main() {
-        uv = pos * 0.5 + 0.5;
-        gl_Position = vec4(pos, 0.99, 1.0);
-      }
-    `;
-
-    const waterFs = `#version 300 es
-      precision highp float;
-      in vec2 uv;
-      out vec4 outColor;
-      uniform float t;
-
-      float wave(vec2 p, float freq, float speed, float ang) {
-        float c = cos(ang), s = sin(ang);
-        vec2 r = mat2(c, -s, s, c) * p;
-        return sin(r.x * freq + t * speed) * cos(r.y * freq * 0.85 - t * speed * 0.7);
-      }
-
-      void main() {
-        vec2 p = vec2(uv.x, uv.y * 1.777);
-        vec2 flow = p + vec2(t * 0.035, -t * 0.055);
-        float w1 = wave(flow, 7.5, 1.3, 0.4);
-        float w2 = wave(flow * 1.45 + 2.1, 13.0, -1.9, -0.7);
-        float caustics = pow(max(0.0, 1.0 - abs(w1 + w2 * 0.65)), 3.2);
-        float depth = 0.5 + 0.5 * sin(p.y * 2.4 + w1 * 0.35);
-        vec3 deepCol = vec3(0.07, 0.22, 0.27);
-        vec3 midCol = vec3(0.14, 0.39, 0.44);
-        vec3 col = mix(deepCol, midCol, depth * 0.75 + 0.15);
-        col += vec3(0.14, 0.34, 0.36) * caustics * 0.45;
-        outColor = vec4(col, 1.0);
-      }
-    `;
-
-    const meshVs = `#version 300 es
-      precision highp float;
-      in vec4 data; // x: kind (0=koi, 1=pad, 2=lotus), y: id, z: u (-1..1), w: v (0..1)
-      uniform float t;
-      uniform vec4 koiPose[3];
-      uniform vec4 padData[10];
-      uniform vec4 lotusData[3];
-      out vec2 vUv;
-      out float vKind;
-      out float vId;
-      out float vShade;
-
-      mat2 rot(float a) {
-        float c = cos(a), s = sin(a);
-        return mat2(c, -s, s, c);
-      }
-
-      vec2 toClip(vec2 worldPos) {
-        return vec2(worldPos.x * 1.92 - 0.96, worldPos.y * 1.08 - 0.96);
-      }
-
-      float smoothstepF(float e0, float e1, float x) {
-        float k = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
-        return k * k * (3.0 - 2.0 * k);
-      }
-
-      void main() {
-        float kind = data.x;
-        float id = data.y;
-        float u = data.z;
-        float v = data.w;
-        vKind = kind;
-        vId = id;
-        vec2 p = vec2(0.0);
-        float shade = 1.0;
-
-        if (kind < 0.5) {
-          int idx = int(id + 0.5);
-          vec4 pose = koiPose[0];
-          if (idx == 1) pose = koiPose[1];
-          else if (idx == 2) pose = koiPose[2];
-          float spineWave = sin(v * 6.2 - t * 6.2 + pose.w) * (0.04 + 0.16 * v * v);
-          float widthProfile = sin(pow(v, 0.72) * 3.14159265) * 0.16;
-          float tailFlare = smoothstepF(0.72, 1.0, v) * 0.14 * (0.7 + 0.3 * abs(u));
-          float pec = exp(-pow((v - 0.28) * 14.0, 2.0)) * abs(u) * 0.15 * (0.85 + 0.15 * sin(t * 7.0 + pose.w));
-          vec2 local = vec2(u * (widthProfile + tailFlare + pec) + spineWave, (v - 0.45) * 0.88);
-          vec2 world = pose.xy + rot(pose.z) * local;
-          float lift = 0.025 * sin(t * 2.2 + pose.w + v * 2.0);
-          p = toClip(world + vec2(0.0, lift));
-          vUv = vec2(u * 0.5 + 0.5, v);
-          shade = 0.88 + 0.18 * (1.0 - abs(u)) + 0.08 * cos(v * 4.0 - t * 2.0);
-        } else if (kind < 1.5) {
-          int idx = int(id + 0.5);
-          vec4 pad = padData[0];
-          for (int k = 0; k < 10; k++) {
-            if (k == idx) pad = padData[k];
-          }
-          float r = (0.12 + 0.88 * v) * pad.z;
-          float theta = u * 3.14159265 * 0.94 + pad.w;
-          float bob = 0.012 * sin(t * 1.4 + float(idx) * 1.3);
-          vec2 world = pad.xy + vec2(cos(theta), sin(theta)) * r + vec2(0.0, bob);
-          p = toClip(world);
-          vUv = vec2(cos(theta) * 0.5 + 0.5, sin(theta) * 0.5 + 0.5);
-          shade = 0.78 + 0.24 * v;
-        } else {
-          int idx = int(id + 0.5);
-          vec4 lot = lotusData[0];
-          if (idx == 1) lot = lotusData[1];
-          else if (idx == 2) lot = lotusData[2];
-          float bloom = 0.68 + 0.32 * sin(t * 0.65 + lot.w);
-          float ring = floor(v * 3.0);
-          float localV = fract(v * 3.0);
-          float theta = u * 3.14159265 + ring * 0.52 + t * 0.08;
-          float petalWave = 0.82 + 0.22 * cos(theta * (7.0 + ring * 2.0));
-          float r = (0.04 + 0.24 * localV + ring * 0.085) * lot.z * bloom * petalWave;
-          float lift = (0.04 * (1.0 - localV) + 0.03 * ring) * bloom;
-          vec2 world = lot.xy + vec2(cos(theta), sin(theta)) * r + vec2(0.0, lift);
-          p = toClip(world);
-          vUv = vec2(0.5 + 0.5 * (u * 0.5 + 0.5), 0.5 + 0.5 * localV);
-          shade = 0.86 + 0.22 * localV;
-        }
-
-        gl_Position = vec4(p, kind < 0.5 ? 0.2 : (kind < 1.5 ? 0.4 : 0.1), 1.0);
-      }
-    `;
-
-    const meshFs = `#version 300 es
-      precision highp float;
-      in vec2 vUv;
-      in float vKind;
-      in float vId;
-      in float vShade;
-      out vec4 outColor;
-      uniform sampler2D atlasTex;
-      uniform float t;
-
-      void main() {
-        if (vKind < 0.5) {
-          vec2 kUv = vec2(vUv.x * 0.5, vUv.y);
-          vec4 texCol = texture(atlasTex, kUv);
-          float ripple = 0.92 + 0.08 * sin(vUv.y * 28.0 - t * 5.0 + vId);
-          outColor = vec4(texCol.rgb * vShade * ripple, 0.96);
-        } else if (vKind < 1.5) {
-          vec2 d = vUv * 2.0 - 1.0;
-          float r = length(d);
-          float vein = 0.88 + 0.12 * cos(atan(d.y, d.x) * 12.0);
-          float k = clamp((r - 0.1) / 0.85, 0.0, 1.0);
-          float padMix = k * k * (3.0 - 2.0 * k);
-          vec3 padCol = mix(vec3(0.14, 0.34, 0.19), vec3(0.36, 0.56, 0.27), padMix);
-          outColor = vec4(padCol * vein * vShade, 0.95);
-        } else {
-          vec2 lUv = vec2(0.5 + vUv.x * 0.5, vUv.y);
-          vec4 texCol = texture(atlasTex, lUv);
-          float glow = 0.95 + 0.15 * sin(t * 2.0 + vId * 2.1);
-          vec3 col = mix(vec3(0.95, 0.56, 0.72), texCol.rgb, 0.72) * glow * vShade;
-          outColor = vec4(col, 0.97);
-        }
-      }
-    `;
-
-    function compile(type, src) {
-      const s = gl.createShader(type);
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(s));
-      }
-      return s;
-    }
-
-    function link(vsSrc, fsSrc) {
-      const p = gl.createProgram();
-      gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
-      gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
-      gl.linkProgram(p);
-      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-        throw new Error(gl.getProgramInfoLog(p));
-      }
-      return p;
-    }
-
-    const waterProg = link(waterVs, waterFs);
-    const meshProg = link(meshVs, meshFs);
-
-    const quadVao = gl.createVertexArray();
-    gl.bindVertexArray(quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
-    const qLoc = gl.getAttribLocation(waterProg, "pos");
-    gl.enableVertexAttribArray(qLoc);
-    gl.vertexAttribPointer(qLoc, 2, gl.FLOAT, false, 0, 0);
-
-    const verts = [], indices = [];
-    function addGrid(kind, id, nx, ny) {
-      const base = verts.length / 4;
-      for (let y = 0; y <= ny; y++) {
-        for (let x = 0; x <= nx; x++) {
-          verts.push(kind, id, (x / nx) * 2 - 1, y / ny);
-          const k = base + x + y * (nx + 1);
-          if (y && x) indices.push(k, k - 1, k - nx - 1, k - nx - 1, k - 1, k - nx - 2);
-        }
-      }
-    }
-    for (let i = 0; i < 3; i++) addGrid(0, i, 14, 36);
-    for (let i = 0; i < 10; i++) addGrid(1, i, 24, 8);
-    for (let i = 0; i < 3; i++) addGrid(2, i, 28, 12);
-
-    const meshVao = gl.createVertexArray();
-    gl.bindVertexArray(meshVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
-    const mLoc = gl.getAttribLocation(meshProg, "data");
-    gl.enableVertexAttribArray(mLoc);
-    gl.vertexAttribPointer(mLoc, 4, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
-
-    const pads = new Float32Array([
-      0.16, 1.56, 0.20, 0.4,
-      0.84, 1.50, 0.23, 2.2,
-      0.08, 1.24, 0.16, 4.1,
-      0.92, 1.12, 0.18, 1.1,
-      0.12, 0.62, 0.17, 5.2,
-      0.88, 0.72, 0.19, 3.0,
-      0.66, 0.34, 0.16, 0.8,
-      0.26, 0.12, 0.22, 2.7,
-      0.78, 0.08, 0.24, 4.6,
-      0.50, 1.66, 0.15, 1.9,
-    ]);
-    const lotuses = new Float32Array([
-      0.90, 0.86, 0.92, 0.0,
-      0.18, 0.24, 1.18, 2.1,
-      0.06, 1.00, 0.75, 4.2,
-    ]);
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-
-    const uWaterT = gl.getUniformLocation(waterProg, "t");
-    const uMeshT = gl.getUniformLocation(meshProg, "t");
-    const uKoiPose = gl.getUniformLocation(meshProg, "koiPose");
-    const uPadData = gl.getUniformLocation(meshProg, "padData");
-    const uLotusData = gl.getUniformLocation(meshProg, "lotusData");
-
-    function koiPath(i, t) {
-      const w = (t / LOOP) * PI * 2;
-      if (i === 0) {
-        const x = 0.50 + 0.24 * cos(w + 0.2);
-        const y = 1.26 + 0.11 * sin(w * 2.0);
-        return [x, y, atan2(-0.24 * sin(w + 0.2), 0.22 * cos(w * 2.0)) - PI * 0.5, 0.0];
-      }
-      if (i === 1) {
-        const x = 0.42 + 0.20 * cos(w + 2.4);
-        const y = 0.74 + 0.16 * sin(w + 2.4);
-        return [x, y, atan2(-0.20 * sin(w + 2.4), 0.16 * cos(w + 2.4)) - PI * 0.5, 1.9];
-      }
-      const x = 0.68 + 0.13 * sin(w + 4.1);
-      const y = 0.96 + 0.28 * cos(w + 4.1);
-      return [x, y, atan2(0.13 * cos(w + 4.1), -0.28 * sin(w + 4.1)) - PI * 0.5, 3.7];
-    }
-
-    return (t) => {
-      gl.viewport(0, 0, W, H);
-      gl.clearColor(0.03, 0.08, 0.1, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-
-      gl.useProgram(waterProg);
-      gl.bindVertexArray(quadVao);
-      gl.uniform1f(uWaterT, t);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-
-      const koiPose = new Float32Array(12);
-      for (let i = 0; i < 3; i++) {
-        const [x, y, ang, ph] = koiPath(i, t);
-        koiPose.set([x, y, ang, ph], i * 4);
-      }
-
-      gl.useProgram(meshProg);
-      gl.bindVertexArray(meshVao);
-      gl.uniform1f(uMeshT, t);
-      gl.uniform4fv(uKoiPose, koiPose);
-      gl.uniform4fv(uPadData, pads);
-      gl.uniform4fv(uLotusData, lotuses);
-      gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
-      return glCanvas;
-    };
+    const coreR = Math.max(3, round(6 * s));
+    pxRect(pctx, lot.x - coreR, lot.y - coreR, coreR * 2, coreR * 2, PAL.lotusCore);
+    pxRect(pctx, lot.x - coreR * 0.5, lot.y - coreR * 0.5, coreR, coreR, PAL.lotusGold);
   }
 
-  const halo = layer(540, 960), small = layer(180, 320);
-  function glow(img) {
-    c.save();
-    c.drawImage(img, 0, 0);
-    halo.clearRect(0, 0, 540, 960);
-    halo.drawImage(img, 0, 0, 540, 960);
-    small.clearRect(0, 0, 180, 320);
-    small.drawImage(halo.canvas, 0, 0, 180, 320);
-    c.globalCompositeOperation = "lighter";
-    c.filter = "blur(6px)";
-    c.globalAlpha = 0.28;
-    c.drawImage(halo.canvas, 0, 0, W, H);
-    c.filter = "blur(28px)";
-    c.globalAlpha = 0.20;
-    c.drawImage(small.canvas, 0, 0, W, H);
-    c.restore();
+  function koiPose(i, t) {
+    const w = (t / LOOP) * PI * 2;
+    if (i === 0) {
+      const x = 138 + 38 * cos(w + 0.3);
+      const y = 148 + 14 * sin(w * 2);
+      const vx = -38 * sin(w + 0.3);
+      const vy = 28 * cos(w * 2);
+      return { x, y, ang: atan2(vy, vx), scale: 1.08, phase: 0.0 };
+    }
+    if (i === 1) {
+      const x = 96 + 34 * cos(w + 2.4);
+      const y = 296 + 18 * sin(w + 2.1);
+      const vx = -34 * sin(w + 2.4);
+      const vy = 18 * cos(w + 2.1);
+      return { x, y, ang: atan2(vy, vx), scale: 1.0, phase: 1.8 };
+    }
+    const x = 192 + 18 * sin(w + 4.0);
+    const y = 266 + 44 * cos(w + 3.9);
+    const vx = 18 * cos(w + 4.0);
+    const vy = -44 * sin(w + 3.9);
+    return { x, y, ang: atan2(vy, vx), scale: 0.96, phase: 3.4 };
+  }
+
+  function drawPixelKoi(koi, t) {
+    const segments = 26;
+    const length = 78 * koi.scale;
+    const cosA = cos(koi.ang), sinA = sin(koi.ang);
+    const nx = -sinA, ny = cosA;
+
+    const spine = [];
+    for (let s = 0; s <= segments; s++) {
+      const u = s / segments; // 0 = head, 1 = tail tip
+      const wave = sin(u * 7.5 - t * 6.5 + koi.phase) * (1.2 + 7.5 * u * u) * koi.scale;
+      const dist = (0.48 - u) * length;
+      spine.push({
+        u,
+        x: koi.x + cosA * dist + nx * wave,
+        y: koi.y + sinA * dist + ny * wave,
+      });
+    }
+
+    // Pectoral & pelvic fins
+    const finSpecs = [
+      { idx: 6,  side: -1, len: 18, wid: 8, flap: 0.25 },
+      { idx: 6,  side: 1,  len: 18, wid: 8, flap: -0.25 },
+      { idx: 14, side: -1, len: 12, wid: 6, flap: 0.2 },
+      { idx: 14, side: 1,  len: 12, wid: 6, flap: -0.2 },
+    ];
+    for (const f of finSpecs) {
+      const pt = spine[f.idx];
+      const flap = sin(t * 7 + koi.phase + f.side) * f.flap;
+      const ang = koi.ang + f.side * 1.15 + flap;
+      const fx = pt.x + cos(ang) * f.len * 0.5 * koi.scale;
+      const fy = pt.y + sin(ang) * f.len * 0.5 * koi.scale;
+      pctx.save();
+      pctx.translate(round(fx), round(fy));
+      pctx.rotate(ang);
+      pxRect(pctx, -f.len * 0.45 * koi.scale, -f.wid * 0.5 * koi.scale, f.len * koi.scale, f.wid * koi.scale, PAL.koiOutline);
+      pxRect(pctx, -f.len * 0.35 * koi.scale, -f.wid * 0.3 * koi.scale, f.len * 0.75 * koi.scale, f.wid * 0.6 * koi.scale, PAL.koiFin);
+      pctx.restore();
+    }
+
+    // Outline pass
+    for (const pt of spine) {
+      const r = (pt.u < 0.78
+        ? sin(powHalf(pt.u) * PI) * 12.5 + 2.5
+        : (1 - pt.u) * 28 + 2.2) * koi.scale;
+      pxRect(pctx, pt.x - r - 1.5, pt.y - r * 0.72 - 1.5, (r + 1.5) * 2, (r * 0.72 + 1.5) * 2, PAL.koiOutline);
+    }
+
+    // Kohaku body & patches
+    for (const pt of spine) {
+      const u = pt.u;
+      const r = (u < 0.78
+        ? sin(powHalf(u) * PI) * 12.5 + 2.5
+        : (1 - u) * 28 + 2.2) * koi.scale;
+      let col = PAL.koiWhite;
+      if (u > 0.82) col = PAL.koiFin;
+      else if (u < 0.24 || (u > 0.36 && u < 0.54) || (u > 0.64 && u < 0.75)) {
+        col = ((floor(u * 20) + floor(koi.phase * 3)) % 2 === 0) ? PAL.koiOrange : PAL.koiDeep;
+      } else if (u > 0.25 && u < 0.34) {
+        col = PAL.koiShade;
+      }
+      pxRect(pctx, pt.x - r, pt.y - r * 0.72, r * 2, r * 1.44, col);
+      if (col === PAL.koiOrange || col === PAL.koiDeep) {
+        pxRect(pctx, pt.x - r * 0.45, pt.y - r * 0.32, r * 0.9, r * 0.5, PAL.koiBright);
+      }
+    }
+
+    // Eyes
+    const head = spine[2];
+    for (const side of [-1, 1]) {
+      const ex = head.x + nx * side * 6.5 * koi.scale;
+      const ey = head.y + ny * side * 6.5 * koi.scale;
+      pxRect(pctx, ex - 2, ey - 2, 4, 4, "#101417");
+      pxRect(pctx, ex - 1, ey - 2, 2, 2, "#ffffff");
+    }
+  }
+  function powHalf(u) { return Math.pow(Math.max(0.01, u), 0.72); }
+
+  function drawPixelSparkles(t) {
+    const dots = [
+      [148, 224], [154, 232], [148, 240], [160, 238],
+      [112, 194], [182, 336], [234, 434],
+    ];
+    for (let i = 0; i < dots.length; i++) {
+      const [x, y] = dots[i];
+      const pulse = 0.5 + 0.5 * sin(t * 2.6 + i * 1.7);
+      if (pulse > 0.35) {
+        pxRect(pctx, x, y + sin(t + i) * 2, 2, 2, i < 4 ? "#eef8f7" : PAL.lotusGold);
+      }
+    }
+  }
+
+  function renderPond(t) {
+    drawPixelWater(t);
+    for (let i = 0; i < 3; i++) drawPixelKoi(koiPose(i, t), t);
+    for (const pad of PADS) drawPixelPad(pad, t);
+    for (const lot of LOTUSES) drawPixelLotus(lot, t);
+    drawPixelSparkles(t);
+    return pond;
   }
 
   function drawRipples(t) {
     c.save();
     c.strokeStyle = "rgba(215, 250, 245, 0.22)";
-    c.lineWidth = 2.5;
+    c.lineWidth = 3;
     const centers = [[540, 980, 0.0], [760, 1080, 1.7], [320, 1420, 3.2]];
     for (const [cx, cy, ph] of centers) {
       const p = (t * 0.35 + ph) % 1;
@@ -478,11 +361,12 @@
         document.fonts.load('italic 96px "Instrument Serif"'),
         new Promise((r) => setTimeout(r, 1500)),
       ]);
-      const renderPond = createPondRenderer(atlas.canvas);
       const start = performance.now();
       const tick = (now) => {
         const t = ((now - start) / 1000) % LOOP;
-        glow(renderPond(t));
+        c.imageSmoothingEnabled = false;
+        c.clearRect(0, 0, W, H);
+        c.drawImage(renderPond(t), 0, 0, PW, PH, 0, 0, W, H);
         drawRipples(t);
         drawTitle(t);
         requestAnimationFrame(tick);
