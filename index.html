@@ -39,14 +39,30 @@
     display: none;
     z-index: 50;
   }
+  #picker {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 40;
+    font: 12px/1.2 ui-monospace, monospace;
+    color: #d9f3ee;
+    background: rgba(8, 22, 28, 0.85);
+    border: 1px solid rgba(155, 224, 214, 0.35);
+    padding: 8px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
 </style>
-<canvas width="1080" height="1920" aria-label="Pixel-art koi pond with lily pads and blooming lotus flowers."></canvas>
+<canvas width="1080" height="1920" aria-label="Animated pixel-art koi pond."></canvas>
 <div id="status"></div>
+<label id="picker">Load reference image <input id="fileInput" type="file" accept="image/*" hidden /></label>
 <script>
   const W = 1080, H = 1920, LOOP = 24;
-  const PW = 270, PH = 480, PX = 4; // 4x4 pixel grid matching 9:16 portrait
-  const statusEl = document.getElementById("status");
+  // Put your reference image next to this HTML file as "pond-ref.jpg", or pick it with the button.
+  const REF_SRC = "pond-ref.jpg";
 
+  const statusEl = document.getElementById("status");
+  const fileInput = document.getElementById("fileInput");
   function showError(msg) {
     statusEl.textContent = msg;
     statusEl.style.display = "block";
@@ -56,274 +72,82 @@
 
   const canvas = document.querySelector("canvas");
   const c = canvas.getContext("2d", { alpha: false });
-  const { PI, sin, cos, atan2, floor, round } = Math;
+  const { PI, sin, cos, round } = Math;
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function smoothstep(a, b, x) {
     const t = clamp01((x - a) / (b - a));
     return t * t * (3 - 2 * t);
   }
-  function pxRect(ctx, x, y, w, h, color) {
-    ctx.fillStyle = color;
-    ctx.fillRect(round(x), round(y), Math.max(1, round(w)), Math.max(1, round(h)));
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error(`Could not load "${src}".`));
+      img.src = src;
+    });
   }
 
-  // Offscreen pixel buffer
-  const pond = document.createElement("canvas");
-  pond.width = PW;
-  pond.height = PH;
-  const pctx = pond.getContext("2d", { alpha: false });
-  pctx.imageSmoothingEnabled = false;
-
-  const PAL = {
-    waterDeep: "#183e4a",
-    waterMid: "#245765",
-    waterLight: "#3b7682",
-    waterRim: "#67a4ad",
-    padDark: "#2d4927",
-    padMid: "#4d7134",
-    padLight: "#769946",
-    padVein: "#94b558",
-    koiOutline: "#3d1810",
-    koiWhite: "#f5efe6",
-    koiShade: "#c7beb4",
-    koiOrange: "#e85a1c",
-    koiBright: "#ff8838",
-    koiDeep: "#b83612",
-    koiFin: "#f7e3c6",
-    lotusOuter: "#b85c7b",
-    lotusMid: "#e38da8",
-    lotusLight: "#f9c6d6",
-    lotusCore: "#e89d22",
-    lotusGold: "#ffd65c",
-    sparkle: "#fff2c2",
-  };
-
-  const PADS = [
-    { x: 34,  y: 78,  rx: 28, ry: 18, rot: 0.2,  notch: 0.4 },
-    { x: 128, y: 18,  rx: 34, ry: 22, rot: -0.3, notch: 2.3 },
-    { x: 215, y: 36,  rx: 38, ry: 24, rot: 0.5,  notch: -2.5 },
-    { x: 246, y: 108, rx: 30, ry: 20, rot: 0.1,  notch: 3.1 },
-    { x: 12,  y: 122, rx: 24, ry: 16, rot: -0.2, notch: 0.1 },
-    { x: 248, y: 186, rx: 25, ry: 17, rot: 0.4,  notch: 2.8 },
-    { x: 142, y: 396, rx: 24, ry: 15, rot: -0.1, notch: 1.4 },
-    { x: 218, y: 408, rx: 28, ry: 18, rot: 0.2,  notch: -1.8 },
-    { x: 168, y: 458, rx: 38, ry: 24, rot: 0.05, notch: 2.2 },
-    { x: 76,  y: 452, rx: 24, ry: 16, rot: -0.3, notch: -0.6 },
-  ];
-
-  const LOTUSES = [
-    { x: 236, y: 268, scale: 1.05, phase: 0.0 },
-    { x: 36,  y: 422, scale: 1.25, phase: 2.1 },
-    { x: 4,   y: 236, scale: 0.72, phase: 4.2 },
-  ];
-
-  function drawPixelWater(t) {
-    for (let y = 0; y < PH; y += 2) {
-      const ny = y / PH;
-      for (let x = 0; x < PW; x += 2) {
-        const nx = x / PW;
-        const w1 = sin(nx * 19 + t * 0.9) * cos(ny * 26 - t * 0.65);
-        const w2 = sin((nx + ny) * 31 - t * 1.25);
-        const ridge = 1 - Math.min(1, Math.abs(w1 * 0.7 + w2 * 0.3));
-        const depthBias = sin(ny * 7.5 + w1 * 0.4) * 0.5 + 0.5;
-
-        let col = PAL.waterDeep;
-        if (ridge > 0.88) col = PAL.waterRim;
-        else if (ridge > 0.74) col = PAL.waterLight;
-        else if (depthBias > 0.58 || ridge > 0.56) col = PAL.waterMid;
-
-        pctx.fillStyle = col;
-        pctx.fillRect(x, y, 2, 2);
-      }
-    }
-    // Subtle dark reed-shadow streaks near top-left edge
-    for (let i = 0; i < 12; i++) {
-      const rx = 14 + i * 5;
-      const len = 18 + ((i * 11) % 24) + sin(t * 1.5 + i) * 3;
-      pxRect(pctx, rx, 94, 2, len, "rgba(13, 34, 42, 0.45)");
-    }
+  // Quantize reference to a crisp pixel grid matching the artwork's density
+  function makePixelBase(img) {
+    const pw = 135, ph = 240;
+    const base = document.createElement("canvas");
+    base.width = pw;
+    base.height = ph;
+    const bctx = base.getContext("2d");
+    bctx.imageSmoothingEnabled = true;
+    bctx.drawImage(img, 0, 0, pw, ph);
+    return base;
   }
 
-  function drawPixelPad(pad, t) {
-    const bobY = sin(t * 1.2 + pad.notch) * 2.2;
-    const cx = pad.x;
-    const cy = pad.y + bobY;
-    const step = 2;
+  // Patch out the 3 koi areas on the base canvas so they can swim independently
+  function makeCleanPond(base) {
+    const clean = document.createElement("canvas");
+    clean.width = base.width;
+    clean.height = base.height;
+    const ctx = clean.getContext("2d");
+    ctx.drawImage(base, 0, 0);
 
-    for (let dy = -pad.ry; dy <= pad.ry; dy += step) {
-      for (let dx = -pad.rx; dx <= pad.rx; dx += step) {
-        const ca = cos(pad.rot), sa = sin(pad.rot);
-        const lx = dx * ca - dy * sa;
-        const ly = dx * sa + dy * ca;
-        const dist = Math.hypot(lx / pad.rx, ly / pad.ry);
-        if (dist > 1.0) continue;
-
-        let ang = atan2(ly, lx) - pad.notch;
-        while (ang > PI) ang -= PI * 2;
-        while (ang < -PI) ang += PI * 2;
-        if (Math.abs(ang) < 0.24 && dist > 0.08) continue;
-
-        const edgeNoise = sin(ang * 9 + pad.notch * 3) * 0.05;
-        let col = PAL.padMid;
-        if (dist > 0.86 + edgeNoise) col = PAL.padDark;
-        else if (dist < 0.22) col = PAL.padVein;
-        else if (ly < -pad.ry * 0.25 || dist < 0.55) col = PAL.padLight;
-
-        pctx.fillStyle = col;
-        pctx.fillRect(round(cx + dx), round(cy + dy), step, step);
-      }
-    }
-  }
-
-  function drawPixelLotus(lot, t) {
-    const bloom = 0.92 + 0.08 * sin(t * 1.1 + lot.phase);
-    const s = lot.scale * bloom;
-    const rings = [
-      { count: 12, len: 24 * s, wid: 8 * s, r0: 6 * s, col: PAL.lotusOuter },
-      { count: 10, len: 19 * s, wid: 7 * s, r0: 4 * s, col: PAL.lotusMid },
-      { count: 8,  len: 13 * s, wid: 5 * s, r0: 2 * s, col: PAL.lotusLight },
+    // Approximate koi bounding boxes in [0..135, 0..240]
+    const patches = [
+      { x: 0,  y: 98,  w: 102, h: 46, fill: "#235361" }, // top-left koi
+      { x: 0,  y: 146, w: 74,  h: 36, fill: "#1b434f" }, // lower-left koi
+      { x: 70, y: 70,  w: 44,  h: 104, fill: "#1d4754" }, // right vertical koi
     ];
-
-    for (const ring of rings) {
-      for (let i = 0; i < ring.count; i++) {
-        const a = (i / ring.count) * PI * 2 + lot.phase * 0.3 + sin(t * 0.8 + i) * 0.04;
-        const px = lot.x + cos(a) * (ring.r0 + ring.len * 0.45);
-        const py = lot.y + sin(a) * (ring.r0 + ring.len * 0.45);
-        pctx.save();
-        pctx.translate(round(px), round(py));
-        pctx.rotate(a);
-        pxRect(pctx, -ring.len * 0.5, -ring.wid * 0.5, ring.len, ring.wid, PAL.koiOutline);
-        pxRect(pctx, -ring.len * 0.5 + 1.5, -ring.wid * 0.5 + 1.5, Math.max(2, ring.len - 3), Math.max(2, ring.wid - 3), ring.col);
-        pctx.restore();
-      }
+    for (const p of patches) {
+      ctx.fillStyle = p.fill;
+      ctx.fillRect(p.x, p.y, p.w, p.h);
     }
-    const coreR = Math.max(3, round(6 * s));
-    pxRect(pctx, lot.x - coreR, lot.y - coreR, coreR * 2, coreR * 2, PAL.lotusCore);
-    pxRect(pctx, lot.x - coreR * 0.5, lot.y - coreR * 0.5, coreR, coreR, PAL.lotusGold);
+    return clean;
   }
 
-  function koiPose(i, t) {
-    const w = (t / LOOP) * PI * 2;
-    if (i === 0) {
-      const x = 138 + 38 * cos(w + 0.3);
-      const y = 148 + 14 * sin(w * 2);
-      const vx = -38 * sin(w + 0.3);
-      const vy = 28 * cos(w * 2);
-      return { x, y, ang: atan2(vy, vx), scale: 1.08, phase: 0.0 };
-    }
-    if (i === 1) {
-      const x = 96 + 34 * cos(w + 2.4);
-      const y = 296 + 18 * sin(w + 2.1);
-      const vx = -34 * sin(w + 2.4);
-      const vy = 18 * cos(w + 2.1);
-      return { x, y, ang: atan2(vy, vx), scale: 1.0, phase: 1.8 };
-    }
-    const x = 192 + 18 * sin(w + 4.0);
-    const y = 266 + 44 * cos(w + 3.9);
-    const vx = 18 * cos(w + 4.0);
-    const vy = -44 * sin(w + 3.9);
-    return { x, y, ang: atan2(vy, vx), scale: 0.96, phase: 3.4 };
-  }
-
-  function drawPixelKoi(koi, t) {
-    const segments = 26;
-    const length = 78 * koi.scale;
-    const cosA = cos(koi.ang), sinA = sin(koi.ang);
-    const nx = -sinA, ny = cosA;
-
-    const spine = [];
-    for (let s = 0; s <= segments; s++) {
-      const u = s / segments; // 0 = head, 1 = tail tip
-      const wave = sin(u * 7.5 - t * 6.5 + koi.phase) * (1.2 + 7.5 * u * u) * koi.scale;
-      const dist = (0.48 - u) * length;
-      spine.push({
-        u,
-        x: koi.x + cosA * dist + nx * wave,
-        y: koi.y + sinA * dist + ny * wave,
-      });
-    }
-
-    // Pectoral & pelvic fins
-    const finSpecs = [
-      { idx: 6,  side: -1, len: 18, wid: 8, flap: 0.25 },
-      { idx: 6,  side: 1,  len: 18, wid: 8, flap: -0.25 },
-      { idx: 14, side: -1, len: 12, wid: 6, flap: 0.2 },
-      { idx: 14, side: 1,  len: 12, wid: 6, flap: -0.2 },
+  // Extract koi cutouts from the reference image
+  function extractKoiSprites(base) {
+    const specs = [
+      { sx: 0,  sy: 98,  sw: 102, sh: 46, angle: -0.05 },
+      { sx: 0,  sy: 146, sw: 74,  sh: 36, angle: -0.15 },
+      { sx: 70, sy: 70,  sw: 44,  sh: 104, angle: 0.08 },
     ];
-    for (const f of finSpecs) {
-      const pt = spine[f.idx];
-      const flap = sin(t * 7 + koi.phase + f.side) * f.flap;
-      const ang = koi.ang + f.side * 1.15 + flap;
-      const fx = pt.x + cos(ang) * f.len * 0.5 * koi.scale;
-      const fy = pt.y + sin(ang) * f.len * 0.5 * koi.scale;
-      pctx.save();
-      pctx.translate(round(fx), round(fy));
-      pctx.rotate(ang);
-      pxRect(pctx, -f.len * 0.45 * koi.scale, -f.wid * 0.5 * koi.scale, f.len * koi.scale, f.wid * koi.scale, PAL.koiOutline);
-      pxRect(pctx, -f.len * 0.35 * koi.scale, -f.wid * 0.3 * koi.scale, f.len * 0.75 * koi.scale, f.wid * 0.6 * koi.scale, PAL.koiFin);
-      pctx.restore();
-    }
+    return specs.map((s) => {
+      const el = document.createElement("canvas");
+      el.width = s.sw;
+      el.height = s.sh;
+      const ctx = el.getContext("2d");
+      ctx.drawImage(base, s.sx, s.sy, s.sw, s.sh, 0, 0, s.sw, s.sh);
 
-    // Outline pass
-    for (const pt of spine) {
-      const r = (pt.u < 0.78
-        ? sin(powHalf(pt.u) * PI) * 12.5 + 2.5
-        : (1 - pt.u) * 28 + 2.2) * koi.scale;
-      pxRect(pctx, pt.x - r - 1.5, pt.y - r * 0.72 - 1.5, (r + 1.5) * 2, (r * 0.72 + 1.5) * 2, PAL.koiOutline);
-    }
-
-    // Kohaku body & patches
-    for (const pt of spine) {
-      const u = pt.u;
-      const r = (u < 0.78
-        ? sin(powHalf(u) * PI) * 12.5 + 2.5
-        : (1 - u) * 28 + 2.2) * koi.scale;
-      let col = PAL.koiWhite;
-      if (u > 0.82) col = PAL.koiFin;
-      else if (u < 0.24 || (u > 0.36 && u < 0.54) || (u > 0.64 && u < 0.75)) {
-        col = ((floor(u * 20) + floor(koi.phase * 3)) % 2 === 0) ? PAL.koiOrange : PAL.koiDeep;
-      } else if (u > 0.25 && u < 0.34) {
-        col = PAL.koiShade;
+      // Remove water-colored border pixels around each koi using flood/color distance
+      const img = ctx.getImageData(0, 0, s.sw, s.sh);
+      const d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        const isWater = b > r + 14 && g > r * 0.95 && r < 95;
+        if (isWater) d[i + 3] = 0;
       }
-      pxRect(pctx, pt.x - r, pt.y - r * 0.72, r * 2, r * 1.44, col);
-      if (col === PAL.koiOrange || col === PAL.koiDeep) {
-        pxRect(pctx, pt.x - r * 0.45, pt.y - r * 0.32, r * 0.9, r * 0.5, PAL.koiBright);
-      }
-    }
-
-    // Eyes
-    const head = spine[2];
-    for (const side of [-1, 1]) {
-      const ex = head.x + nx * side * 6.5 * koi.scale;
-      const ey = head.y + ny * side * 6.5 * koi.scale;
-      pxRect(pctx, ex - 2, ey - 2, 4, 4, "#101417");
-      pxRect(pctx, ex - 1, ey - 2, 2, 2, "#ffffff");
-    }
-  }
-  function powHalf(u) { return Math.pow(Math.max(0.01, u), 0.72); }
-
-  function drawPixelSparkles(t) {
-    const dots = [
-      [148, 224], [154, 232], [148, 240], [160, 238],
-      [112, 194], [182, 336], [234, 434],
-    ];
-    for (let i = 0; i < dots.length; i++) {
-      const [x, y] = dots[i];
-      const pulse = 0.5 + 0.5 * sin(t * 2.6 + i * 1.7);
-      if (pulse > 0.35) {
-        pxRect(pctx, x, y + sin(t + i) * 2, 2, 2, i < 4 ? "#eef8f7" : PAL.lotusGold);
-      }
-    }
-  }
-
-  function renderPond(t) {
-    drawPixelWater(t);
-    for (let i = 0; i < 3; i++) drawPixelKoi(koiPose(i, t), t);
-    for (const pad of PADS) drawPixelPad(pad, t);
-    for (const lot of LOTUSES) drawPixelLotus(lot, t);
-    drawPixelSparkles(t);
-    return pond;
+      ctx.putImageData(img, 0, 0);
+      return { canvas: el, ...s };
+    });
   }
 
   function drawRipples(t) {
@@ -333,7 +157,7 @@
     const centers = [[540, 980, 0.0], [760, 1080, 1.7], [320, 1420, 3.2]];
     for (const [cx, cy, ph] of centers) {
       const p = (t * 0.35 + ph) % 1;
-      c.globalAlpha = (1 - p) * 0.35;
+      c.globalAlpha = (1 - p) * 0.32;
       c.beginPath();
       c.ellipse(cx, cy, 24 + p * 150, 14 + p * 90, 0, 0, PI * 2);
       c.stroke();
@@ -355,26 +179,87 @@
     c.restore();
   }
 
-  async function init() {
+  let state = null;
+  async function setupFromImage(img) {
+    const base = makePixelBase(img);
+    const cleanPond = makeCleanPond(base);
+    const koi = extractKoiSprites(base);
+    state = { base, cleanPond, koi };
+    statusEl.style.display = "none";
+  }
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
     try {
-      await Promise.race([
-        document.fonts.load('italic 96px "Instrument Serif"'),
-        new Promise((r) => setTimeout(r, 1500)),
-      ]);
-      const start = performance.now();
-      const tick = (now) => {
-        const t = ((now - start) / 1000) % LOOP;
-        c.imageSmoothingEnabled = false;
-        c.clearRect(0, 0, W, H);
-        c.drawImage(renderPond(t), 0, 0, PW, PH, 0, 0, W, H);
-        drawRipples(t);
-        drawTitle(t);
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
-    } catch (err) {
-      showError(`Failed to initialize koi pond:\n${err?.message || err}`);
+      const img = await loadImage(url);
+      await setupFromImage(img);
+    } finally {
+      URL.revokeObjectURL(url);
     }
+  });
+
+  async function init() {
+    await Promise.race([
+      document.fonts.load('italic 96px "Instrument Serif"'),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+
+    try {
+      const img = await loadImage(REF_SRC);
+      await setupFromImage(img);
+    } catch {
+      showError(
+        'Save your reference image as "pond-ref.jpg" next to this HTML file, ' +
+        'or click "Load reference image" in the bottom-right corner.'
+      );
+    }
+
+    const start = performance.now();
+    const tick = (now) => {
+      const t = ((now - start) / 1000) % LOOP;
+      c.imageSmoothingEnabled = false;
+      c.clearRect(0, 0, W, H);
+
+      if (state) {
+        const { cleanPond, koi } = state;
+        const pw = cleanPond.width, ph = cleanPond.height;
+
+        // Subtle water shimmer drift
+        const driftX = round(sin(t * 0.7) * 2);
+        c.drawImage(cleanPond, 0, 0, pw, ph, driftX * 4, 0, W, H);
+
+        // Animate the 3 koi along gentle loops
+        const motions = [
+          { dx: cos(t * 0.6) * 18, dy: sin(t * 1.2) * 8,  rot: sin(t * 0.6) * 0.05 },
+          { dx: cos(t * 0.5 + 2) * 14, dy: sin(t * 1.0 + 2) * 10, rot: sin(t * 0.5 + 2) * 0.06 },
+          { dx: sin(t * 0.55 + 1) * 10, dy: cos(t * 0.55 + 1) * 20, rot: cos(t * 0.55 + 1) * 0.05 },
+        ];
+        koi.forEach((k, i) => {
+          const m = motions[i];
+          const cx = (k.sx + k.sw * 0.5 + m.dx) * (W / pw);
+          const cy = (k.sy + k.sh * 0.5 + m.dy) * (H / ph);
+          c.save();
+          c.translate(round(cx), round(cy));
+          c.rotate(m.rot);
+          c.drawImage(
+            k.canvas,
+            0, 0, k.sw, k.sh,
+            -(k.sw * W / pw) * 0.5,
+            -(k.sh * H / ph) * 0.5,
+            k.sw * W / pw,
+            k.sh * H / ph
+          );
+          c.restore();
+        });
+      }
+
+      drawRipples(t);
+      drawTitle(t);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
   window.addEventListener("load", init);
 </script>
