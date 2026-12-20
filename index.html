@@ -39,12 +39,16 @@
     display: none;
     z-index: 50;
   }
-  #picker {
+  .controls {
     position: fixed;
     right: 16px;
     bottom: 16px;
     z-index: 40;
+    display: flex;
+    gap: 8px;
     font: 12px/1.2 ui-monospace, monospace;
+  }
+  .btn {
     color: #d9f3ee;
     background: rgba(8, 22, 28, 0.85);
     border: 1px solid rgba(155, 224, 214, 0.35);
@@ -55,14 +59,19 @@
 </style>
 <canvas width="1080" height="1920" aria-label="Animated pixel-art koi pond."></canvas>
 <div id="status"></div>
-<label id="picker">Load reference image <input id="fileInput" type="file" accept="image/*" hidden /></label>
+<div class="controls">
+  <button id="modeBtn" class="btn" type="button">Mode: Cutout Swim</button>
+  <label class="btn">Load reference image <input id="fileInput" type="file" accept="image/*" hidden /></label>
+</div>
 <script>
   const W = 1080, H = 1920, LOOP = 24;
-  // Put your reference image next to this HTML file as "pond-ref.jpg", or pick it with the button.
+  const PW = 135, PH = 240;
   const REF_SRC = "pond-ref.jpg";
 
   const statusEl = document.getElementById("status");
   const fileInput = document.getElementById("fileInput");
+  const modeBtn = document.getElementById("modeBtn");
+
   function showError(msg) {
     statusEl.textContent = msg;
     statusEl.style.display = "block";
@@ -72,12 +81,18 @@
 
   const canvas = document.querySelector("canvas");
   const c = canvas.getContext("2d", { alpha: false });
-  const { PI, sin, cos, round } = Math;
+  const { PI, sin, cos, round, hypot } = Math;
 
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
   function smoothstep(a, b, x) {
     const t = clamp01((x - a) / (b - a));
     return t * t * (3 - 2 * t);
+  }
+  function wrapLoop(t) {
+    return ((t % LOOP) + LOOP) % LOOP;
+  }
+  function loopAngle(t, cycles = 1, phase = 0) {
+    return (t / LOOP) * PI * 2 * cycles + phase;
   }
 
   function loadImage(src) {
@@ -90,60 +105,173 @@
     });
   }
 
-  // Quantize reference to a crisp pixel grid matching the artwork's density
+  // Approximate koi regions on the 135x240 grid (tuned to your uploaded reference)
+  const KOI_SPECS = [
+    { x: 16, y: 42,  w: 68, h: 48, angle: -0.08 }, // upper koi
+    { x: 24, y: 112, w: 46, h: 44, angle: -0.14 }, // lower-left koi
+    { x: 64, y: 82,  w: 44, h: 64, angle:  0.06 }, // right vertical koi
+  ];
+
   function makePixelBase(img) {
-    const pw = 135, ph = 240;
     const base = document.createElement("canvas");
-    base.width = pw;
-    base.height = ph;
+    base.width = PW;
+    base.height = PH;
     const bctx = base.getContext("2d");
     bctx.imageSmoothingEnabled = true;
-    bctx.drawImage(img, 0, 0, pw, ph);
+    bctx.drawImage(img, 0, 0, PW, PH);
     return base;
   }
 
-  // Patch out the 3 koi areas on the base canvas so they can swim independently
+  function isKoiColor(r, g, b) {
+    // Orange/red/white koi markings
+    const orange = r > 135 && g > 45 && b < 110 && (r - b) > 55;
+    const white = r > 185 && g > 180 && b > 170;
+    return orange || white;
+  }
+
+  // Build a clean pond background by pulling water pixels from outside each koi box
   function makeCleanPond(base) {
     const clean = document.createElement("canvas");
-    clean.width = base.width;
-    clean.height = base.height;
+    clean.width = PW;
+    clean.height = PH;
     const ctx = clean.getContext("2d");
     ctx.drawImage(base, 0, 0);
 
-    // Approximate koi bounding boxes in [0..135, 0..240]
-    const patches = [
-      { x: 0,  y: 98,  w: 102, h: 46, fill: "#235361" }, // top-left koi
-      { x: 0,  y: 146, w: 74,  h: 36, fill: "#1b434f" }, // lower-left koi
-      { x: 70, y: 70,  w: 44,  h: 104, fill: "#1d4754" }, // right vertical koi
-    ];
-    for (const p of patches) {
-      ctx.fillStyle = p.fill;
-      ctx.fillRect(p.x, p.y, p.w, p.h);
+    const src = ctx.getImageData(0, 0, PW, PH);
+    const out = ctx.getImageData(0, 0, PW, PH);
+    const sd = src.data, od = out.data;
+
+    for (const s of KOI_SPECS) {
+      const x0 = Math.max(0, s.x), y0 = Math.max(0, s.y);
+      const x1 = Math.min(PW - 1, s.x + s.w), y1 = Math.min(PH - 1, s.y + s.h);
+      const pad = 6;
+
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const i = (y * PW + x) * 4;
+          const r = sd[i], g = sd[i + 1], b = sd[i + 2];
+          if (!isKoiColor(r, g, b)) continue;
+
+          // Blend nearest non-koi water from left/right/top/bottom edges
+          const samples = [];
+          const pick = (sx, sy) => {
+            if (sx < 0 || sy < 0 || sx >= PW || sy >= PH) return;
+            const si = (sy * PW + sx) * 4;
+            if (!isKoiColor(sd[si], sd[si + 1], sd[si + 2])) {
+              samples.push([sd[si], sd[si + 1], sd[si + 2]]);
+            }
+          };
+
+          for (let d = 1; d <= pad && samples.length < 4; d++) {
+            pick(Math.max(0, x0 - d), y);
+            pick(Math.min(PW - 1, x1 + d), y);
+            pick(x, Math.max(0, y0 - d));
+            pick(x, Math.min(PH - 1, y1 + d));
+          }
+
+          if (samples.length) {
+            let sr = 0, sg = 0, sb = 0;
+            for (const [cr, cg, cb] of samples) { sr += cr; sg += cg; sb += cb; }
+            const n = samples.length;
+            const edgeT = smoothstep(0, 5, Math.min(x - x0, x1 - x, y - y0, y1 - y));
+            const mix = 0.72 + 0.28 * edgeT;
+            od[i]     = round(r * (1 - mix) + (sr / n) * mix);
+            od[i + 1] = round(g * (1 - mix) + (sg / n) * mix);
+            od[i + 2] = round(b * (1 - mix) + (sb / n) * mix);
+          }
+        }
+      }
     }
+
+    ctx.putImageData(out, 0, 0);
     return clean;
   }
 
-  // Extract koi cutouts from the reference image
+  // Extract koi sprites using flood-fill from borders + remove isolated 1px noise
   function extractKoiSprites(base) {
-    const specs = [
-      { sx: 0,  sy: 98,  sw: 102, sh: 46, angle: -0.05 },
-      { sx: 0,  sy: 146, sw: 74,  sh: 36, angle: -0.15 },
-      { sx: 70, sy: 70,  sw: 44,  sh: 104, angle: 0.08 },
-    ];
-    return specs.map((s) => {
-      const el = document.createElement("canvas");
-      el.width = s.sw;
-      el.height = s.sh;
-      const ctx = el.getContext("2d");
-      ctx.drawImage(base, s.sx, s.sy, s.sw, s.sh, 0, 0, s.sw, s.sh);
+    const bctx = base.getContext("2d");
+    const baseData = bctx.getImageData(0, 0, PW, PH).data;
 
-      // Remove water-colored border pixels around each koi using flood/color distance
-      const img = ctx.getImageData(0, 0, s.sw, s.sh);
+    return KOI_SPECS.map((s) => {
+      const el = document.createElement("canvas");
+      el.width = s.w;
+      el.height = s.h;
+      const ctx = el.getContext("2d");
+      ctx.drawImage(base, s.x, s.y, s.w, s.h, 0, 0, s.w, s.h);
+
+      const img = ctx.getImageData(0, 0, s.w, s.h);
       const d = img.data;
-      for (let i = 0; i < d.length; i += 4) {
+      const total = s.w * s.h;
+      const visited = new Uint8Array(total);
+      const bgMask = new Uint8Array(total);
+
+      let wr = 0, wg = 0, wb = 0, wn = 0;
+      const addBorder = (x, y) => {
+        const bx = Math.min(PW - 1, Math.max(0, s.x + x));
+        const by = Math.min(PH - 1, Math.max(0, s.y + y));
+        const bi = (by * PW + bx) * 4;
+        if (!isKoiColor(baseData[bi], baseData[bi + 1], baseData[bi + 2])) {
+          wr += baseData[bi]; wg += baseData[bi + 1]; wb += baseData[bi + 2]; wn++;
+        }
+      };
+      for (let x = 0; x < s.w; x++) { addBorder(x, 0); addBorder(x, s.h - 1); }
+      for (let y = 0; y < s.h; y++) { addBorder(0, y); addBorder(s.w - 1, y); }
+      wr = wn ? wr / wn : 35;
+      wg = wn ? wg / wn : 85;
+      wb = wn ? wb / wn : 102;
+
+      const isBg = (i) => {
         const r = d[i], g = d[i + 1], b = d[i + 2];
-        const isWater = b > r + 14 && g > r * 0.95 && r < 95;
-        if (isWater) d[i + 3] = 0;
+        if (isKoiColor(r, g, b)) return false;
+        return hypot(r - wr, g - wg, b - wb) < 58;
+      };
+
+      const queue = [];
+      for (let x = 0; x < s.w; x++) {
+        for (const y of [0, s.h - 1]) {
+          const p = y * s.w + x;
+          if (!visited[p] && isBg(p * 4)) { visited[p] = 1; bgMask[p] = 1; queue.push(p); }
+        }
+      }
+      for (let y = 0; y < s.h; y++) {
+        for (const x of [0, s.w - 1]) {
+          const p = y * s.w + x;
+          if (!visited[p] && isBg(p * 4)) { visited[p] = 1; bgMask[p] = 1; queue.push(p); }
+        }
+      }
+
+      let head = 0;
+      while (head < queue.length) {
+        const p = queue[head++];
+        const x = p % s.w, y = (p / s.w) | 0;
+        const nbs = [
+          x > 0 ? p - 1 : -1,
+          x < s.w - 1 ? p + 1 : -1,
+          y > 0 ? p - s.w : -1,
+          y < s.h - 1 ? p + s.w : -1,
+        ];
+        for (const np of nbs) {
+          if (np < 0 || visited[np]) continue;
+          visited[np] = 1;
+          if (isBg(np * 4)) { bgMask[np] = 1; queue.push(np); }
+        }
+      }
+
+      // Drop tiny isolated specks (fewer than 2 connected foreground neighbors)
+      const fgMask = new Uint8Array(total);
+      for (let p = 0; p < total; p++) {
+        if (bgMask[p]) continue;
+        const x = p % s.w, y = (p / s.w) | 0;
+        let fgN = 0;
+        if (x > 0 && !bgMask[p - 1]) fgN++;
+        if (x < s.w - 1 && !bgMask[p + 1]) fgN++;
+        if (y > 0 && !bgMask[p - s.w]) fgN++;
+        if (y < s.h - 1 && !bgMask[p + s.w]) fgN++;
+        if (fgN >= 2) fgMask[p] = 1;
+      }
+
+      for (let p = 0; p < total; p++) {
+        d[p * 4 + 3] = fgMask[p] ? 255 : 0;
       }
       ctx.putImageData(img, 0, 0);
       return { canvas: el, ...s };
@@ -152,21 +280,46 @@
 
   function drawRipples(t) {
     c.save();
-    c.strokeStyle = "rgba(215, 250, 245, 0.22)";
+    c.strokeStyle = "rgba(215, 250, 245, 0.24)";
     c.lineWidth = 3;
-    const centers = [[540, 980, 0.0], [760, 1080, 1.7], [320, 1420, 3.2]];
-    for (const [cx, cy, ph] of centers) {
-      const p = (t * 0.35 + ph) % 1;
-      c.globalAlpha = (1 - p) * 0.32;
+    const centers = [
+      [540, 980, 0.0, 1.0],
+      [760, 1080, 0.33, 2.0],
+      [320, 1420, 0.67, 1.0],
+    ];
+    for (const [cx, cy, phaseOffset, cycles] of centers) {
+      const p = ((t / LOOP) * cycles + phaseOffset) % 1;
+      const env = sin(p * PI);
+      c.globalAlpha = (1 - p) * 0.3 * (0.4 + 0.6 * env);
       c.beginPath();
-      c.ellipse(cx, cy, 24 + p * 150, 14 + p * 90, 0, 0, PI * 2);
+      c.ellipse(cx, cy, 24 + p * 155, 14 + p * 92, 0, 0, PI * 2);
       c.stroke();
     }
     c.restore();
   }
 
+  function drawCaustics(t) {
+    c.save();
+    c.globalCompositeOperation = "screen";
+    const bands = [
+      { y: 520, h: 190, cycles: 1, phase: 0.0, alpha: 0.04 },
+      { y: 1020, h: 240, cycles: 2, phase: 1.4, alpha: 0.045 },
+      { y: 1520, h: 220, cycles: 1, phase: 2.8, alpha: 0.035 },
+    ];
+    for (const b of bands) {
+      const shiftX = sin(loopAngle(t, b.cycles, b.phase)) * 42;
+      const grad = c.createLinearGradient(0, b.y, W, b.y + b.h);
+      grad.addColorStop(0, "rgba(150, 238, 228, 0)");
+      grad.addColorStop(0.5, `rgba(150, 238, 228, ${b.alpha})`);
+      grad.addColorStop(1, "rgba(150, 238, 228, 0)");
+      c.fillStyle = grad;
+      c.fillRect(shiftX - 60, b.y, W + 120, b.h);
+    }
+    c.restore();
+  }
+
   function drawTitle(t) {
-    const a = 1 - smoothstep(3.2, 4.2, t);
+    const a = 1 - smoothstep(10.0, 12.0, t);
     if (a <= 0) return;
     c.save();
     c.globalAlpha = a;
@@ -175,11 +328,56 @@
     c.shadowColor = "rgba(10, 30, 36, 0.85)";
     c.shadowBlur = 18;
     c.font = 'italic 96px "Instrument Serif", Georgia, serif';
-    c.fillText("Still water, living bloom", W / 2, 230 - t * 6);
+    c.fillText("Still water, living bloom", W / 2, 230 - smoothstep(0, 12, t) * 18);
+    c.restore();
+  }
+
+  function drawKoiWithUndulation(koiItem, motion, t, idx) {
+    const { canvas: sprite, w, h, x, y, angle } = koiItem;
+    const scaleX = W / PW;
+    const scaleY = H / PH;
+    const drawW = w * scaleX;
+    const drawH = h * scaleY;
+
+    const cx = round((x + w * 0.5 + motion.dx) * scaleX);
+    const cy = round((y + h * 0.5 + motion.dy) * scaleY);
+
+    const verticalKoi = h > w * 1.25;
+    const slices = 10;
+    const phase = loopAngle(t, 6, idx * 1.9);
+
+    c.save();
+    c.translate(cx, cy);
+    c.rotate(angle + motion.rot);
+
+    if (verticalKoi) {
+      const sliceH = h / slices;
+      const outSliceH = drawH / slices;
+      for (let s = 0; s < slices; s++) {
+        const norm = s / (slices - 1);
+        const wave = sin(phase - norm * 3.4) * (norm * norm) * 10;
+        c.drawImage(sprite, 0, s * sliceH, w, sliceH, -drawW * 0.5 + wave, -drawH * 0.5 + s * outSliceH, drawW, outSliceH + 1);
+      }
+    } else {
+      const sliceW = w / slices;
+      const outSliceW = drawW / slices;
+      for (let s = 0; s < slices; s++) {
+        const norm = s / (slices - 1);
+        const wave = sin(phase - norm * 3.4) * (norm * norm) * 10;
+        c.drawImage(sprite, s * sliceW, 0, sliceW, h, -drawW * 0.5 + s * outSliceW, -drawH * 0.5 + wave, outSliceW + 1, drawH);
+      }
+    }
     c.restore();
   }
 
   let state = null;
+  let cleanOnly = false;
+
+  modeBtn.addEventListener("click", () => {
+    cleanOnly = !cleanOnly;
+    modeBtn.textContent = cleanOnly ? "Mode: Clean Pond" : "Mode: Cutout Swim";
+  });
+
   async function setupFromImage(img) {
     const base = makePixelBase(img);
     const cleanPond = makeCleanPond(base);
@@ -218,41 +416,28 @@
 
     const start = performance.now();
     const tick = (now) => {
-      const t = ((now - start) / 1000) % LOOP;
+      const t = wrapLoop((now - start) / 1000);
       c.imageSmoothingEnabled = false;
       c.clearRect(0, 0, W, H);
 
       if (state) {
-        const { cleanPond, koi } = state;
-        const pw = cleanPond.width, ph = cleanPond.height;
+        const { base, cleanPond, koi } = state;
+        const driftX = round(cos(loopAngle(t, 1, 0)) * 2);
 
-        // Subtle water shimmer drift
-        const driftX = round(sin(t * 0.7) * 2);
-        c.drawImage(cleanPond, 0, 0, pw, ph, driftX * 4, 0, W, H);
+        if (cleanOnly) {
+          c.drawImage(base, 0, 0, PW, PH, driftX * 4, 0, W, H);
+          drawCaustics(t);
+        } else {
+          c.drawImage(cleanPond, 0, 0, PW, PH, driftX * 4, 0, W, H);
+          drawCaustics(t);
 
-        // Animate the 3 koi along gentle loops
-        const motions = [
-          { dx: cos(t * 0.6) * 18, dy: sin(t * 1.2) * 8,  rot: sin(t * 0.6) * 0.05 },
-          { dx: cos(t * 0.5 + 2) * 14, dy: sin(t * 1.0 + 2) * 10, rot: sin(t * 0.5 + 2) * 0.06 },
-          { dx: sin(t * 0.55 + 1) * 10, dy: cos(t * 0.55 + 1) * 20, rot: cos(t * 0.55 + 1) * 0.05 },
-        ];
-        koi.forEach((k, i) => {
-          const m = motions[i];
-          const cx = (k.sx + k.sw * 0.5 + m.dx) * (W / pw);
-          const cy = (k.sy + k.sh * 0.5 + m.dy) * (H / ph);
-          c.save();
-          c.translate(round(cx), round(cy));
-          c.rotate(m.rot);
-          c.drawImage(
-            k.canvas,
-            0, 0, k.sw, k.sh,
-            -(k.sw * W / pw) * 0.5,
-            -(k.sh * H / ph) * 0.5,
-            k.sw * W / pw,
-            k.sh * H / ph
-          );
-          c.restore();
-        });
+          const motions = [
+            { dx: cos(loopAngle(t, 1, 0)) * 6,  dy: sin(loopAngle(t, 2, 0)) * 4,  rot: sin(loopAngle(t, 1, 0)) * 0.03 },
+            { dx: cos(loopAngle(t, 1, 2)) * 5,  dy: sin(loopAngle(t, 2, 2)) * 5,  rot: sin(loopAngle(t, 1, 2)) * 0.04 },
+            { dx: sin(loopAngle(t, 1, 1)) * 4,  dy: cos(loopAngle(t, 1, 1)) * 7,  rot: cos(loopAngle(t, 1, 1)) * 0.03 },
+          ];
+          koi.forEach((k, i) => drawKoiWithUndulation(k, motions[i], t, i));
+        }
       }
 
       drawRipples(t);
