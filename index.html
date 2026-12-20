@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Koi Pond • 1080×1920</title>
+<title>143 • Koi Pond</title>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
 <style>
@@ -52,7 +52,7 @@ window.addEventListener("unhandledrejection", (e) => showError(`Promise error:\n
 
 const canvas = document.querySelector("canvas");
 const c = canvas.getContext("2d", { alpha: false });
-const { PI, sin, cos, atan2, hypot } = Math;
+const { PI, sin, cos, atan2 } = Math;
 
 function layer(w = W, h = H) {
   const el = document.createElement("canvas");
@@ -63,26 +63,25 @@ function layer(w = W, h = H) {
 function clamp(x) { return Math.min(1, Math.max(0, x)); }
 function smoothstep(a, b, x) { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); }
 
-// Offscreen pixel-inspired koi & lotus sprite atlas for crisp WebGL sampling
+// Offscreen koi & lotus sprite atlas
 const atlas = layer(1024, 512);
 function buildAtlas() {
   atlas.clearRect(0, 0, 1024, 512);
-
-  // Tile 0: Koi body & Kohaku markings (512x512)
   const g = atlas;
+
+  // Tile 0: Kohaku koi body
   g.save();
   g.translate(256, 256);
-  // Subtle dark contour
   g.fillStyle = "#261412";
   g.beginPath();
   g.ellipse(0, 0, 68, 224, 0, 0, PI * 2);
   g.fill();
-  // Pearl-white base
+
   g.fillStyle = "#f7efe6";
   g.beginPath();
   g.ellipse(0, 0, 60, 214, 0, 0, PI * 2);
   g.fill();
-  // Orange/vermilion patches
+
   const patches = [
     [0, -145, 48, 56, "#ea5a1e"],
     [-22, -45, 36, 52, "#f26b24"],
@@ -96,14 +95,11 @@ function buildAtlas() {
     g.ellipse(px, py, rx, ry, 0, 0, PI * 2);
     g.fill();
   }
-  // Subtle scale/pixel banding
   g.fillStyle = "rgba(255, 225, 180, 0.22)";
-  for (let y = -170; y <= 170; y += 22) {
-    g.fillRect(-52, y, 104, 6);
-  }
+  for (let y = -170; y <= 170; y += 22) g.fillRect(-52, y, 104, 6);
   g.restore();
 
-  // Tile 1: Lotus radial petal texture (512x512 at x=512)
+  // Tile 1: Lotus radial petal texture
   g.save();
   g.translate(768, 256);
   for (let r = 210; r >= 36; r -= 26) {
@@ -163,31 +159,28 @@ function createPondRenderer(texCanvas) {
     }
 
     void main() {
-      vec2 p = vec2(uv.x * 1.0, uv.y * 1.777);
-      // Gentle current drift
+      vec2 p = vec2(uv.x, uv.y * 1.777);
       vec2 flow = p + vec2(t * 0.035, -t * 0.055);
       float w1 = wave(flow, 7.5, 1.3, 0.4);
       float w2 = wave(flow * 1.45 + 2.1, 13.0, -1.9, -0.7);
       float caustics = pow(max(0.0, 1.0 - abs(w1 + w2 * 0.65)), 3.2);
 
-      // Quantized pixel-like water bands for subtle reference feel
       float depth = 0.5 + 0.5 * sin(p.y * 2.4 + w1 * 0.35);
       vec3 deepCol = vec3(0.07, 0.22, 0.27);
       vec3 midCol  = vec3(0.14, 0.39, 0.44);
       vec3 col = mix(deepCol, midCol, depth * 0.75 + 0.15);
-
-      // Soft submerged caustics & highlights
       col += vec3(0.14, 0.34, 0.36) * caustics * 0.45;
       outColor = vec4(col, 1.0);
     }`;
 
+  // Explicit float casts in GLSL ES 3.00 to avoid int/float operator errors
   const meshVs = `#version 300 es
     precision highp float;
     in vec4 data; // x: kind (0=koi, 1=pad, 2=lotus), y: id, z: u (-1..1), w: v (0..1)
     uniform float t;
-    uniform vec4 koiPose[3]; // xy: pos, z: heading, w: phase
-    uniform vec4 padData[10]; // xy: pos, z: radius, w: angle
-    uniform vec4 lotusData[3]; // xy: pos, z: scale, w: phase
+    uniform vec4 koiPose[3];
+    uniform vec4 padData[10];
+    uniform vec4 lotusData[3];
     out vec2 vUv;
     out float vKind;
     out float vId;
@@ -199,15 +192,14 @@ function createPondRenderer(texCanvas) {
     }
 
     vec2 toClip(vec2 worldPos) {
-      // worldPos in [-1, 1.777] aspect-aware space
       return vec2(worldPos.x * 1.92 - 0.96, worldPos.y * 1.08 - 0.96);
     }
 
     void main() {
       float kind = data.x;
       float id = data.y;
-      float u = data.z; // -1..1
-      float v = data.w; // 0..1 (for koi: 0=head, 1=tail)
+      float u = data.z;
+      float v = data.w;
       vKind = kind;
       vId = id;
 
@@ -215,7 +207,6 @@ function createPondRenderer(texCanvas) {
       float shade = 1.0;
 
       if (kind < 0.5) {
-        // KOI FISH
         int idx = int(id + 0.5);
         vec4 pose = koiPose[0];
         if (idx == 1) pose = koiPose[1];
@@ -223,35 +214,29 @@ function createPondRenderer(texCanvas) {
 
         float spineWave = sin(v * 6.2 - t * 6.2 + pose.w) * (0.04 + 0.16 * v * v);
         float widthProfile = sin(pow(v, 0.72) * 3.14159265) * 0.16;
-        // Tail fin flare
         float tailFlare = smoothstep(0.72, 1.0, v) * 0.14 * (0.7 + 0.3 * abs(u));
-        // Pectoral fins near v=0.28
         float pec = exp(-pow((v - 0.28) * 14.0, 2.0)) * abs(u) * 0.15 * (0.85 + 0.15 * sin(t * 7.0 + pose.w));
 
         vec2 local = vec2(u * (widthProfile + tailFlare + pec) + spineWave, (v - 0.45) * 0.88);
         vec2 world = pose.xy + rot(pose.z) * local;
-        // Subtle 3D tilt/lift
         float lift = 0.025 * sin(t * 2.2 + pose.w + v * 2.0);
         p = toClip(world + vec2(0.0, lift));
         vUv = vec2(u * 0.5 + 0.5, v);
         shade = 0.88 + 0.18 * (1.0 - abs(u)) + 0.08 * cos(v * 4.0 - t * 2.0);
       } else if (kind < 1.5) {
-        // LILY PAD
         int idx = int(id + 0.5);
         vec4 pad = padData[0];
         for (int k = 0; k < 10; k++) {
           if (k == idx) pad = padData[k];
         }
         float r = (0.12 + 0.88 * v) * pad.z;
-        // Notch cut out of one side of the lily pad
         float theta = u * 3.14159265 * 0.94 + pad.w;
-        float bob = 0.012 * sin(t * 1.4 + idx * 1.3);
+        float bob = 0.012 * sin(t * 1.4 + float(idx) * 1.3);
         vec2 world = pad.xy + vec2(cos(theta), sin(theta)) * r + vec2(0.0, bob);
         p = toClip(world);
         vUv = vec2(cos(theta) * 0.5 + 0.5, sin(theta) * 0.5 + 0.5);
         shade = 0.78 + 0.24 * v;
       } else {
-        // BLOOMING LOTUS FLOWER
         int idx = int(id + 0.5);
         vec4 lot = lotusData[0];
         if (idx == 1) lot = lotusData[1];
@@ -285,21 +270,17 @@ function createPondRenderer(texCanvas) {
 
     void main() {
       if (vKind < 0.5) {
-        // Sample koi tile from atlas (left half)
         vec2 kUv = vec2(vUv.x * 0.5, vUv.y);
         vec4 texCol = texture(atlasTex, kUv);
-        // Subtle water shimmer over koi
         float ripple = 0.92 + 0.08 * sin(vUv.y * 28.0 - t * 5.0 + vId);
         outColor = vec4(texCol.rgb * vShade * ripple, 0.96);
       } else if (vKind < 1.5) {
-        // Olive-green lily pad with radial veins
         vec2 d = vUv * 2.0 - 1.0;
         float r = length(d);
         float vein = 0.88 + 0.12 * cos(atan(d.y, d.x) * 12.0);
         vec3 padCol = mix(vec3(0.14, 0.34, 0.19), vec3(0.36, 0.56, 0.27), smoothstep(0.1, 0.95, r));
         outColor = vec4(padCol * vein * vShade, 0.95);
       } else {
-        // Blooming pink lotus with golden center
         vec2 lUv = vec2(0.5 + vUv.x * 0.5, vUv.y);
         vec4 texCol = texture(atlasTex, lUv);
         float glow = 0.95 + 0.15 * sin(t * 2.0 + vId * 2.1);
@@ -332,17 +313,14 @@ function createPondRenderer(texCanvas) {
   const waterProg = link(waterVs, waterFs);
   const meshProg = link(meshVs, meshFs);
 
-  // Fullscreen quad for water
   const quadVao = gl.createVertexArray();
   gl.bindVertexArray(quadVao);
-  const quadBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
   const qLoc = gl.getAttribLocation(waterProg, "pos");
   gl.enableVertexAttribArray(qLoc);
   gl.vertexAttribPointer(qLoc, 2, gl.FLOAT, false, 0, 0);
 
-  // Parametric mesh for 3 koi + 10 lily pads + 3 lotuses
   const verts = [], indices = [];
   function addGrid(kind, id, nx, ny) {
     const base = verts.length / 4;
@@ -360,15 +338,13 @@ function createPondRenderer(texCanvas) {
 
   const meshVao = gl.createVertexArray();
   gl.bindVertexArray(meshVao);
-  const mBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, mBuf);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
   const mLoc = gl.getAttribLocation(meshProg, "data");
   gl.enableVertexAttribArray(mLoc);
   gl.vertexAttribPointer(mLoc, 4, gl.FLOAT, false, 0, 0);
 
-  const iBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
 
   const pads = new Float32Array([
@@ -403,22 +379,16 @@ function createPondRenderer(texCanvas) {
     if (i === 0) {
       const x = 0.50 + 0.24 * cos(w + 0.2);
       const y = 1.26 + 0.11 * sin(w * 2.0);
-      const dx = -0.24 * sin(w + 0.2);
-      const dy = 0.22 * cos(w * 2.0);
-      return [x, y, atan2(dx, dy) - PI * 0.5, 0.0];
+      return [x, y, atan2(-0.24 * sin(w + 0.2), 0.22 * cos(w * 2.0)) - PI * 0.5, 0.0];
     }
     if (i === 1) {
-      const x = 0.42 + 0.20 * cos(w * 1.0 + 2.4);
-      const y = 0.74 + 0.16 * sin(w * 1.0 + 2.4);
-      const dx = -0.20 * sin(w * 1.0 + 2.4);
-      const dy = 0.16 * cos(w * 1.0 + 2.4);
-      return [x, y, atan2(dx, dy) - PI * 0.5, 1.9];
+      const x = 0.42 + 0.20 * cos(w + 2.4);
+      const y = 0.74 + 0.16 * sin(w + 2.4);
+      return [x, y, atan2(-0.20 * sin(w + 2.4), 0.16 * cos(w + 2.4)) - PI * 0.5, 1.9];
     }
     const x = 0.68 + 0.13 * sin(w + 4.1);
     const y = 0.96 + 0.28 * cos(w + 4.1);
-    const dx = 0.13 * cos(w + 4.1);
-    const dy = -0.28 * sin(w + 4.1);
-    return [x, y, atan2(dx, dy) - PI * 0.5, 3.7];
+    return [x, y, atan2(0.13 * cos(w + 4.1), -0.28 * sin(w + 4.1)) - PI * 0.5, 3.7];
   }
 
   return (t) => {
@@ -426,13 +396,11 @@ function createPondRenderer(texCanvas) {
     gl.clearColor(0.03, 0.08, 0.1, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    // 1. Water layer
     gl.useProgram(waterProg);
     gl.bindVertexArray(quadVao);
     gl.uniform1f(uWaterT, t);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // 2. Pads, koi, lotuses
     const koiPose = new Float32Array(12);
     for (let i = 0; i < 3; i++) {
       const [x, y, ang, ph] = koiPath(i, t);
@@ -451,7 +419,6 @@ function createPondRenderer(texCanvas) {
   };
 }
 
-// Two-pass soft bloom matching the earlier template
 const halo = layer(540, 960), small = layer(180, 320);
 function glow(img) {
   c.save();
@@ -468,13 +435,9 @@ function drawRipples(t) {
   c.save();
   c.strokeStyle = "rgba(215, 250, 245, 0.22)";
   c.lineWidth = 2.5;
-  const centers = [
-    [540, 980, 0.0],
-    [760, 1080, 1.7],
-    [320, 1420, 3.2],
-  ];
+  const centers = [[540, 980, 0.0], [760, 1080, 1.7], [320, 1420, 3.2]];
   for (const [cx, cy, ph] of centers) {
-    const p = ((t * 0.35 + ph) % 1);
+    const p = (t * 0.35 + ph) % 1;
     c.globalAlpha = (1 - p) * 0.35;
     c.beginPath();
     c.ellipse(cx, cy, 24 + p * 150, 14 + p * 90, 0, 0, PI * 2);
