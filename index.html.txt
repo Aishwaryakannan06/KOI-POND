@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Koi Pond • 1080×1920</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: #061015;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, 56.25dvh);
+    max-height: 100dvh;
+    object-fit: contain;
+  }
+  #status {
+    position: fixed;
+    inset: 24px;
+    margin: auto;
+    max-width: 640px;
+    height: fit-content;
+    padding: 18px 22px;
+    border-radius: 12px;
+    background: rgba(8, 22, 28, 0.94);
+    border: 1px solid rgba(155, 224, 214, 0.35);
+    color: #e7faf6;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    display: none;
+    z-index: 50;
+  }
+</style>
+<canvas width="1080" height="1920" aria-label="Animated koi pond with lily pads and blooming lotus flowers."></canvas>
+<div id="status"></div>
+<script>
+const W = 1080, H = 1920, LOOP = 24;
+const statusEl = document.getElementById("status");
+function showError(msg) {
+  statusEl.textContent = msg;
+  statusEl.style.display = "block";
+}
+window.addEventListener("error", (e) => showError(`Runtime error:\n${e.message || e.error}`));
+window.addEventListener("unhandledrejection", (e) => showError(`Promise error:\n${e.reason?.message || e.reason}`));
+
+const canvas = document.querySelector("canvas");
+const c = canvas.getContext("2d", { alpha: false });
+const { PI, sin, cos, atan2, hypot } = Math;
+
+function layer(w = W, h = H) {
+  const el = document.createElement("canvas");
+  el.width = w; el.height = h;
+  return el.getContext("2d");
+}
+
+function clamp(x) { return Math.min(1, Math.max(0, x)); }
+function smoothstep(a, b, x) { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); }
+
+// Offscreen pixel-inspired koi & lotus sprite atlas for crisp WebGL sampling
+const atlas = layer(1024, 512);
+function buildAtlas() {
+  atlas.clearRect(0, 0, 1024, 512);
+
+  // Tile 0: Koi body & Kohaku markings (512x512)
+  const g = atlas;
+  g.save();
+  g.translate(256, 256);
+  // Subtle dark contour
+  g.fillStyle = "#261412";
+  g.beginPath();
+  g.ellipse(0, 0, 68, 224, 0, 0, PI * 2);
+  g.fill();
+  // Pearl-white base
+  g.fillStyle = "#f7efe6";
+  g.beginPath();
+  g.ellipse(0, 0, 60, 214, 0, 0, PI * 2);
+  g.fill();
+  // Orange/vermilion patches
+  const patches = [
+    [0, -145, 48, 56, "#ea5a1e"],
+    [-22, -45, 36, 52, "#f26b24"],
+    [24, 28, 38, 58, "#d94718"],
+    [-14, 118, 30, 48, "#ea5a1e"],
+    [12, 168, 22, 34, "#c83b14"],
+  ];
+  for (const [px, py, rx, ry, col] of patches) {
+    g.fillStyle = col;
+    g.beginPath();
+    g.ellipse(px, py, rx, ry, 0, 0, PI * 2);
+    g.fill();
+  }
+  // Subtle scale/pixel banding
+  g.fillStyle = "rgba(255, 225, 180, 0.22)";
+  for (let y = -170; y <= 170; y += 22) {
+    g.fillRect(-52, y, 104, 6);
+  }
+  g.restore();
+
+  // Tile 1: Lotus radial petal texture (512x512 at x=512)
+  g.save();
+  g.translate(768, 256);
+  for (let r = 210; r >= 36; r -= 26) {
+    const petals = 14;
+    for (let i = 0; i < petals; i++) {
+      const a = (i / petals) * PI * 2 + (r % 52 === 0 ? 0.22 : 0);
+      g.save();
+      g.rotate(a);
+      g.fillStyle = r < 70 ? "#f8be3b" : (i % 2 === 0 ? "#f29ab2" : "#d96c8e");
+      g.beginPath();
+      g.ellipse(0, -r * 0.62, r * 0.24, r * 0.44, 0, 0, PI * 2);
+      g.fill();
+      g.restore();
+    }
+  }
+  g.restore();
+}
+buildAtlas();
+
+function createPondRenderer(texCanvas) {
+  const glCanvas = document.createElement("canvas");
+  glCanvas.width = W; glCanvas.height = H;
+  const gl = glCanvas.getContext("webgl2", {
+    alpha: true,
+    premultipliedAlpha: true,
+    antialias: true,
+  });
+  if (!gl) throw new Error("WebGL 2 is not available in this browser.");
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+  const waterVs = `#version 300 es
+    precision highp float;
+    in vec2 pos;
+    out vec2 uv;
+    void main() {
+      uv = pos * 0.5 + 0.5;
+      gl_Position = vec4(pos, 0.99, 1.0);
+    }`;
+
+  const waterFs = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    out vec4 outColor;
+    uniform float t;
+
+    float wave(vec2 p, float freq, float speed, float ang) {
+      float c = cos(ang), s = sin(ang);
+      vec2 r = mat2(c, -s, s, c) * p;
+      return sin(r.x * freq + t * speed) * cos(r.y * freq * 0.85 - t * speed * 0.7);
+    }
+
+    void main() {
+      vec2 p = vec2(uv.x * 1.0, uv.y * 1.777);
+      // Gentle current drift
+      vec2 flow = p + vec2(t * 0.035, -t * 0.055);
+      float w1 = wave(flow, 7.5, 1.3, 0.4);
+      float w2 = wave(flow * 1.45 + 2.1, 13.0, -1.9, -0.7);
+      float caustics = pow(max(0.0, 1.0 - abs(w1 + w2 * 0.65)), 3.2);
+
+      // Quantized pixel-like water bands for subtle reference feel
+      float depth = 0.5 + 0.5 * sin(p.y * 2.4 + w1 * 0.35);
+      vec3 deepCol = vec3(0.07, 0.22, 0.27);
+      vec3 midCol  = vec3(0.14, 0.39, 0.44);
+      vec3 col = mix(deepCol, midCol, depth * 0.75 + 0.15);
+
+      // Soft submerged caustics & highlights
+      col += vec3(0.14, 0.34, 0.36) * caustics * 0.45;
+      outColor = vec4(col, 1.0);
+    }`;
+
+  const meshVs = `#version 300 es
+    precision highp float;
+    in vec4 data; // x: kind (0=koi, 1=pad, 2=lotus), y: id, z: u (-1..1), w: v (0..1)
+    uniform float t;
+    uniform vec4 koiPose[3]; // xy: pos, z: heading, w: phase
+    uniform vec4 padData[10]; // xy: pos, z: radius, w: angle
+    uniform vec4 lotusData[3]; // xy: pos, z: scale, w: phase
+    out vec2 vUv;
+    out float vKind;
+    out float vId;
+    out float vShade;
+
+    mat2 rot(float a) {
+      float c = cos(a), s = sin(a);
+      return mat2(c, -s, s, c);
+    }
+
+    vec2 toClip(vec2 worldPos) {
+      // worldPos in [-1, 1.777] aspect-aware space
+      return vec2(worldPos.x * 1.92 - 0.96, worldPos.y * 1.08 - 0.96);
+    }
+
+    void main() {
+      float kind = data.x;
+      float id = data.y;
+      float u = data.z; // -1..1
+      float v = data.w; // 0..1 (for koi: 0=head, 1=tail)
+      vKind = kind;
+      vId = id;
+
+      vec2 p = vec2(0.0);
+      float shade = 1.0;
+
+      if (kind < 0.5) {
+        // KOI FISH
+        int idx = int(id + 0.5);
+        vec4 pose = koiPose[0];
+        if (idx == 1) pose = koiPose[1];
+        else if (idx == 2) pose = koiPose[2];
+
+        float spineWave = sin(v * 6.2 - t * 6.2 + pose.w) * (0.04 + 0.16 * v * v);
+        float widthProfile = sin(pow(v, 0.72) * 3.14159265) * 0.16;
+        // Tail fin flare
+        float tailFlare = smoothstep(0.72, 1.0, v) * 0.14 * (0.7 + 0.3 * abs(u));
+        // Pectoral fins near v=0.28
+        float pec = exp(-pow((v - 0.28) * 14.0, 2.0)) * abs(u) * 0.15 * (0.85 + 0.15 * sin(t * 7.0 + pose.w));
+
+        vec2 local = vec2(u * (widthProfile + tailFlare + pec) + spineWave, (v - 0.45) * 0.88);
+        vec2 world = pose.xy + rot(pose.z) * local;
+        // Subtle 3D tilt/lift
+        float lift = 0.025 * sin(t * 2.2 + pose.w + v * 2.0);
+        p = toClip(world + vec2(0.0, lift));
+        vUv = vec2(u * 0.5 + 0.5, v);
+        shade = 0.88 + 0.18 * (1.0 - abs(u)) + 0.08 * cos(v * 4.0 - t * 2.0);
+      } else if (kind < 1.5) {
+        // LILY PAD
+        int idx = int(id + 0.5);
+        vec4 pad = padData[0];
+        for (int k = 0; k < 10; k++) {
+          if (k == idx) pad = padData[k];
+        }
+        float r = (0.12 + 0.88 * v) * pad.z;
+        // Notch cut out of one side of the lily pad
+        float theta = u * 3.14159265 * 0.94 + pad.w;
+        float bob = 0.012 * sin(t * 1.4 + idx * 1.3);
+        vec2 world = pad.xy + vec2(cos(theta), sin(theta)) * r + vec2(0.0, bob);
+        p = toClip(world);
+        vUv = vec2(cos(theta) * 0.5 + 0.5, sin(theta) * 0.5 + 0.5);
+        shade = 0.78 + 0.24 * v;
+      } else {
+        // BLOOMING LOTUS FLOWER
+        int idx = int(id + 0.5);
+        vec4 lot = lotusData[0];
+        if (idx == 1) lot = lotusData[1];
+        else if (idx == 2) lot = lotusData[2];
+
+        float bloom = 0.68 + 0.32 * sin(t * 0.65 + lot.w);
+        float ring = floor(v * 3.0);
+        float localV = fract(v * 3.0);
+        float theta = u * 3.14159265 + ring * 0.52 + t * 0.08;
+        float petalWave = 0.82 + 0.22 * cos(theta * (7.0 + ring * 2.0));
+        float r = (0.04 + 0.24 * localV + ring * 0.085) * lot.z * bloom * petalWave;
+        float lift = (0.04 * (1.0 - localV) + 0.03 * ring) * bloom;
+        vec2 world = lot.xy + vec2(cos(theta), sin(theta)) * r + vec2(0.0, lift);
+        p = toClip(world);
+        vUv = vec2(0.5 + 0.5 * (u * 0.5 + 0.5), 0.5 + 0.5 * localV);
+        shade = 0.86 + 0.22 * localV;
+      }
+
+      gl_Position = vec4(p, kind < 0.5 ? 0.2 : (kind < 1.5 ? 0.4 : 0.1), 1.0);
+    }`;
+
+  const meshFs = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    in float vKind;
+    in float vId;
+    in float vShade;
+    out vec4 outColor;
+    uniform sampler2D atlasTex;
+    uniform float t;
+
+    void main() {
+      if (vKind < 0.5) {
+        // Sample koi tile from atlas (left half)
+        vec2 kUv = vec2(vUv.x * 0.5, vUv.y);
+        vec4 texCol = texture(atlasTex, kUv);
+        // Subtle water shimmer over koi
+        float ripple = 0.92 + 0.08 * sin(vUv.y * 28.0 - t * 5.0 + vId);
+        outColor = vec4(texCol.rgb * vShade * ripple, 0.96);
+      } else if (vKind < 1.5) {
+        // Olive-green lily pad with radial veins
+        vec2 d = vUv * 2.0 - 1.0;
+        float r = length(d);
+        float vein = 0.88 + 0.12 * cos(atan(d.y, d.x) * 12.0);
+        vec3 padCol = mix(vec3(0.14, 0.34, 0.19), vec3(0.36, 0.56, 0.27), smoothstep(0.1, 0.95, r));
+        outColor = vec4(padCol * vein * vShade, 0.95);
+      } else {
+        // Blooming pink lotus with golden center
+        vec2 lUv = vec2(0.5 + vUv.x * 0.5, vUv.y);
+        vec4 texCol = texture(atlasTex, lUv);
+        float glow = 0.95 + 0.15 * sin(t * 2.0 + vId * 2.1);
+        vec3 col = mix(vec3(0.95, 0.56, 0.72), texCol.rgb, 0.72) * glow * vShade;
+        outColor = vec4(col, 0.97);
+      }
+    }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+
+  function link(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+
+  const waterProg = link(waterVs, waterFs);
+  const meshProg = link(meshVs, meshFs);
+
+  // Fullscreen quad for water
+  const quadVao = gl.createVertexArray();
+  gl.bindVertexArray(quadVao);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+  const qLoc = gl.getAttribLocation(waterProg, "pos");
+  gl.enableVertexAttribArray(qLoc);
+  gl.vertexAttribPointer(qLoc, 2, gl.FLOAT, false, 0, 0);
+
+  // Parametric mesh for 3 koi + 10 lily pads + 3 lotuses
+  const verts = [], indices = [];
+  function addGrid(kind, id, nx, ny) {
+    const base = verts.length / 4;
+    for (let y = 0; y <= ny; y++) {
+      for (let x = 0; x <= nx; x++) {
+        verts.push(kind, id, (x / nx) * 2 - 1, y / ny);
+        const k = base + x + y * (nx + 1);
+        if (y && x) indices.push(k, k - 1, k - nx - 1, k - nx - 1, k - 1, k - nx - 2);
+      }
+    }
+  }
+  for (let i = 0; i < 3; i++) addGrid(0, i, 14, 36);
+  for (let i = 0; i < 10; i++) addGrid(1, i, 24, 8);
+  for (let i = 0; i < 3; i++) addGrid(2, i, 28, 12);
+
+  const meshVao = gl.createVertexArray();
+  gl.bindVertexArray(meshVao);
+  const mBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, mBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  const mLoc = gl.getAttribLocation(meshProg, "data");
+  gl.enableVertexAttribArray(mLoc);
+  gl.vertexAttribPointer(mLoc, 4, gl.FLOAT, false, 0, 0);
+
+  const iBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
+
+  const pads = new Float32Array([
+    0.16, 1.56, 0.20, 0.4,
+    0.84, 1.50, 0.23, 2.2,
+    0.08, 1.24, 0.16, 4.1,
+    0.92, 1.12, 0.18, 1.1,
+    0.12, 0.62, 0.17, 5.2,
+    0.88, 0.72, 0.19, 3.0,
+    0.66, 0.34, 0.16, 0.8,
+    0.26, 0.12, 0.22, 2.7,
+    0.78, 0.08, 0.24, 4.6,
+    0.50, 1.66, 0.15, 1.9,
+  ]);
+  const lotuses = new Float32Array([
+    0.90, 0.86, 0.92, 0.0,
+    0.18, 0.24, 1.18, 2.1,
+    0.06, 1.00, 0.75, 4.2,
+  ]);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  const uWaterT = gl.getUniformLocation(waterProg, "t");
+  const uMeshT = gl.getUniformLocation(meshProg, "t");
+  const uKoiPose = gl.getUniformLocation(meshProg, "koiPose");
+  const uPadData = gl.getUniformLocation(meshProg, "padData");
+  const uLotusData = gl.getUniformLocation(meshProg, "lotusData");
+
+  function koiPath(i, t) {
+    const w = (t / LOOP) * PI * 2;
+    if (i === 0) {
+      const x = 0.50 + 0.24 * cos(w + 0.2);
+      const y = 1.26 + 0.11 * sin(w * 2.0);
+      const dx = -0.24 * sin(w + 0.2);
+      const dy = 0.22 * cos(w * 2.0);
+      return [x, y, atan2(dx, dy) - PI * 0.5, 0.0];
+    }
+    if (i === 1) {
+      const x = 0.42 + 0.20 * cos(w * 1.0 + 2.4);
+      const y = 0.74 + 0.16 * sin(w * 1.0 + 2.4);
+      const dx = -0.20 * sin(w * 1.0 + 2.4);
+      const dy = 0.16 * cos(w * 1.0 + 2.4);
+      return [x, y, atan2(dx, dy) - PI * 0.5, 1.9];
+    }
+    const x = 0.68 + 0.13 * sin(w + 4.1);
+    const y = 0.96 + 0.28 * cos(w + 4.1);
+    const dx = 0.13 * cos(w + 4.1);
+    const dy = -0.28 * sin(w + 4.1);
+    return [x, y, atan2(dx, dy) - PI * 0.5, 3.7];
+  }
+
+  return (t) => {
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0.03, 0.08, 0.1, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // 1. Water layer
+    gl.useProgram(waterProg);
+    gl.bindVertexArray(quadVao);
+    gl.uniform1f(uWaterT, t);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // 2. Pads, koi, lotuses
+    const koiPose = new Float32Array(12);
+    for (let i = 0; i < 3; i++) {
+      const [x, y, ang, ph] = koiPath(i, t);
+      koiPose.set([x, y, ang, ph], i * 4);
+    }
+
+    gl.useProgram(meshProg);
+    gl.bindVertexArray(meshVao);
+    gl.uniform1f(uMeshT, t);
+    gl.uniform4fv(uKoiPose, koiPose);
+    gl.uniform4fv(uPadData, pads);
+    gl.uniform4fv(uLotusData, lotuses);
+    gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
+
+    return glCanvas;
+  };
+}
+
+// Two-pass soft bloom matching the earlier template
+const halo = layer(540, 960), small = layer(180, 320);
+function glow(img) {
+  c.save();
+  c.drawImage(img, 0, 0);
+  halo.clearRect(0, 0, 540, 960); halo.drawImage(img, 0, 0, 540, 960);
+  small.clearRect(0, 0, 180, 320); small.drawImage(halo.canvas, 0, 0, 180, 320);
+  c.globalCompositeOperation = "lighter";
+  c.filter = "blur(6px)"; c.globalAlpha = 0.28; c.drawImage(halo.canvas, 0, 0, W, H);
+  c.filter = "blur(28px)"; c.globalAlpha = 0.20; c.drawImage(small.canvas, 0, 0, W, H);
+  c.restore();
+}
+
+function drawRipples(t) {
+  c.save();
+  c.strokeStyle = "rgba(215, 250, 245, 0.22)";
+  c.lineWidth = 2.5;
+  const centers = [
+    [540, 980, 0.0],
+    [760, 1080, 1.7],
+    [320, 1420, 3.2],
+  ];
+  for (const [cx, cy, ph] of centers) {
+    const p = ((t * 0.35 + ph) % 1);
+    c.globalAlpha = (1 - p) * 0.35;
+    c.beginPath();
+    c.ellipse(cx, cy, 24 + p * 150, 14 + p * 90, 0, 0, PI * 2);
+    c.stroke();
+  }
+  c.restore();
+}
+
+function drawTitle(t) {
+  const a = 1 - smoothstep(3.2, 4.2, t);
+  if (a <= 0) return;
+  c.save();
+  c.globalAlpha = a;
+  c.textAlign = "center";
+  c.fillStyle = "#ffe8ef";
+  c.shadowColor = "rgba(10, 30, 36, 0.85)";
+  c.shadowBlur = 18;
+  c.font = 'italic 96px "Instrument Serif", Georgia, serif';
+  c.fillText("Still water, living bloom", W / 2, 230 - t * 6);
+  c.restore();
+}
+
+async function init() {
+  try {
+    await Promise.race([
+      document.fonts.load('italic 96px "Instrument Serif"'),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    const renderPond = createPondRenderer(atlas.canvas);
+    const start = performance.now();
+    const tick = (now) => {
+      const t = ((now - start) / 1000) % LOOP;
+      glow(renderPond(t));
+      drawRipples(t);
+      drawTitle(t);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  } catch (err) {
+    showError(`Failed to initialize koi pond:\n${err?.message || err}`);
+  }
+}
+window.addEventListener("load", init);
+</script>
+</html>
